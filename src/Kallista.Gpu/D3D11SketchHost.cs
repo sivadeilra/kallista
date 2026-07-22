@@ -95,8 +95,7 @@ public sealed unsafe class D3D11SketchHost : Control
 #pragma warning restore CS0618
         _compiler = D3DCompiler.GetApi();
 
-        int w = Math.Max(1, Width);
-        int h = Math.Max(1, Height);
+        var (w, h) = ClientPixelSize();
 
         var scDesc = new SwapChainDesc
         {
@@ -175,8 +174,7 @@ public sealed unsafe class D3D11SketchHost : Control
         if (!_deviceReady)
             return;
 
-        int w = Math.Max(1, Width);
-        int h = Math.Max(1, Height);
+        var (w, h) = ClientPixelSize();
 
         _backbufferRtv.Dispose();
         _backbufferRtv = default;
@@ -311,4 +309,33 @@ public sealed unsafe class D3D11SketchHost : Control
     }
 
     private static bool IsMessageQueueEmpty() => !PeekMessage(out _, IntPtr.Zero, 0, 0, 0);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr hWnd, out Rect rect);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    /// <summary>
+    /// The client area in true physical pixels. Under Per-Monitor-V2 DPI awareness this
+    /// matches the screen 1:1, so the swapchain presents without any DWM rescaling
+    /// (which is what caused the fine banding on high-DPI displays).
+    /// </summary>
+    private (int Width, int Height) ClientPixelSize()
+    {
+        if (GetClientRect(Handle, out Rect r))
+        {
+            int w = r.Right - r.Left;
+            int h = r.Bottom - r.Top;
+            if (w > 0 && h > 0)
+                return (w, h);
+        }
+        return (Math.Max(1, Width), Math.Max(1, Height));
+    }
 }
