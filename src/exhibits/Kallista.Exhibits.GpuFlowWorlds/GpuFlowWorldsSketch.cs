@@ -17,7 +17,7 @@ namespace Kallista.Exhibits.GpuFlowWorlds;
 /// </summary>
 public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
 {
-    private const int ParticleCount = 1_500_000;
+    private const int MaxParticles = 2_000_000;
     private const int ThreadGroupSize = 256;
     private const int TrailSize = 2048;   // UV trail texture resolution
     private const int GridN = 256;        // surface tessellation (GridN x GridN quads)
@@ -35,6 +35,18 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
     private int _colorMode;
     private bool _restart;
 
+    // Live-tunable parameters (driven by sliders).
+    private int _activeCount = 1_000_000;
+    private float _tumbleRate = 0.6f;
+    private float _splatIntensity = 0.18f;
+    private float _trailFade = 0.05f;
+    private float _speed = 0.03f;
+    private float _exposure = 0.8f;
+    private float _bloomStrength = 0.8f;
+
+    // Accumulated tumble angles (integrated so rate changes never jump).
+    private float _angX, _angY, _angZ;
+
     public IReadOnlyList<SketchOption> Options => new[]
     {
         new SketchOption
@@ -51,6 +63,17 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
             DefaultIndex = 0,
             OnSelected = i => _colorMode = i,
         },
+    };
+
+    public IReadOnlyList<SketchSlider> Sliders => new[]
+    {
+        new SketchSlider { Name = "Tumble", Min = 0, Max = 2.0, Default = 0.6, Format = "0.00", OnChanged = v => _tumbleRate = (float)v },
+        new SketchSlider { Name = "Particles", Min = 50_000, Max = MaxParticles, Default = 1_000_000, Steps = 195, Format = "#,0", OnChanged = v => _activeCount = (int)v },
+        new SketchSlider { Name = "Intensity", Min = 0.0, Max = 0.5, Default = 0.18, Format = "0.00", OnChanged = v => _splatIntensity = (float)v },
+        new SketchSlider { Name = "Trail", Min = 0.01, Max = 0.15, Default = 0.05, Format = "0.000", OnChanged = v => _trailFade = (float)v },
+        new SketchSlider { Name = "Speed", Min = 0.005, Max = 0.08, Default = 0.03, Format = "0.000", OnChanged = v => _speed = (float)v },
+        new SketchSlider { Name = "Exposure", Min = 0.2, Max = 2.0, Default = 0.8, Format = "0.00", OnChanged = v => _exposure = (float)v },
+        new SketchSlider { Name = "Bloom", Min = 0.0, Max = 2.0, Default = 0.8, Format = "0.00", OnChanged = v => _bloomStrength = (float)v },
     };
 
     private readonly Random _rng = new();
@@ -121,6 +144,12 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
         public uint ShapeMode;
         public uint ColorMode;
         public Vector2 ScreenRes;
+        public float SplatIntensity;
+        public float SurfaceScale;
+#pragma warning disable CS0649 // padding to keep the constant buffer 16-byte aligned
+        public float PadA;
+        public float PadB;
+#pragma warning restore CS0649
         public Matrix4x4 Mvp;
     }
 
@@ -192,8 +221,8 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
         _particleUav.Dispose(); _particleUav = default;
         _particleBuffer.Dispose(); _particleBuffer = default;
 
-        var particles = new Particle[ParticleCount];
-        for (int i = 0; i < ParticleCount; i++)
+        var particles = new Particle[MaxParticles];
+        for (int i = 0; i < MaxParticles; i++)
         {
             float maxAge = 2f + (float)_rng.NextDouble() * 6f;
             particles[i] = new Particle
@@ -209,7 +238,7 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
 
         var desc = new BufferDesc
         {
-            ByteWidth = (uint)(ParticleCount * sizeof(Particle)),
+            ByteWidth = (uint)(MaxParticles * sizeof(Particle)),
             Usage = Usage.Default,
             BindFlags = (uint)(BindFlag.ShaderResource | BindFlag.UnorderedAccess),
             CPUAccessFlags = 0,
@@ -224,11 +253,11 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
         }
 
         var uav = new UnorderedAccessViewDesc { Format = Format.FormatUnknown, ViewDimension = UavDimension.Buffer };
-        uav.Anonymous.Buffer = new BufferUav { FirstElement = 0, NumElements = ParticleCount, Flags = 0 };
+        uav.Anonymous.Buffer = new BufferUav { FirstElement = 0, NumElements = MaxParticles, Flags = 0 };
         SilkMarshal.ThrowHResult(_device.CreateUnorderedAccessView((ID3D11Resource*)_particleBuffer.Handle, &uav, _particleUav.GetAddressOf()));
 
         var srv = new ShaderResourceViewDesc { Format = Format.FormatUnknown, ViewDimension = D3DSrvDimension.D3D11SrvDimensionBuffer };
-        srv.Anonymous.Buffer = new BufferSrv { FirstElement = 0, NumElements = ParticleCount };
+        srv.Anonymous.Buffer = new BufferSrv { FirstElement = 0, NumElements = MaxParticles };
         SilkMarshal.ThrowHResult(_device.CreateShaderResourceView((ID3D11Resource*)_particleBuffer.Handle, &srv, _particleSrv.GetAddressOf()));
     }
 
@@ -421,11 +450,16 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
     private void UpdateConstants(GpuContext ctx, FrameInfo frame)
     {
         float t = (float)frame.TotalSeconds;
+        float dt = (float)Math.Clamp(frame.DeltaSeconds, 0, 1.0 / 20);
         float aspect = ctx.Height > 0 ? (float)ctx.Width / ctx.Height : 1f;
 
-        var model = Matrix4x4.CreateRotationX(t * 0.17f)
-                  * Matrix4x4.CreateRotationY(t * 0.23f)
-                  * Matrix4x4.CreateRotationZ(t * 0.11f);
+        // Integrate tumble so changing the rate never causes a jump.
+        _angX += 0.17f * _tumbleRate * dt;
+        _angY += 0.23f * _tumbleRate * dt;
+        _angZ += 0.11f * _tumbleRate * dt;
+        var model = Matrix4x4.CreateRotationX(_angX)
+                  * Matrix4x4.CreateRotationY(_angY)
+                  * Matrix4x4.CreateRotationZ(_angZ);
         var view = Matrix4x4.CreateLookAt(new Vector3(0, 0, 3.3f), Vector3.Zero, Vector3.UnitY);
         var proj = Matrix4x4.CreatePerspectiveFieldOfView(50f * MathF.PI / 180f, aspect, 0.1f, 100f);
         var mvp = model * view * proj;
@@ -434,18 +468,20 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
         {
             TrailRes = new Vector2(TrailSize, TrailSize),
             Time = t,
-            Dt = (float)Math.Clamp(frame.DeltaSeconds, 0, 1.0 / 20),
+            Dt = dt,
             Period = 6f,
             FieldDrift = 0.01f,
-            Speed = 0.03f,
-            ParticleCount = ParticleCount,
-            TrailFade = 0.03f,
-            Exposure = 1.3f,
-            BloomStrength = 1.0f,
+            Speed = _speed,
+            ParticleCount = (uint)_activeCount,
+            TrailFade = _trailFade,
+            Exposure = _exposure,
+            BloomStrength = _bloomStrength,
             BloomThreshold = 0.4f,
             ShapeMode = (uint)_shapeMode,
             ColorMode = (uint)_colorMode,
             ScreenRes = new Vector2(ctx.Width, ctx.Height),
+            SplatIntensity = _splatIntensity,
+            SurfaceScale = 0.55f,
             Mvp = mvp,
         };
 
@@ -466,7 +502,7 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
         ID3D11UnorderedAccessView* uav = _particleUav.Handle;
         _context.CSSetShader(_simCs, (ID3D11ClassInstance**)null, 0);
         _context.CSSetUnorderedAccessViews(0, 1, &uav, (uint*)null);
-        _context.Dispatch((uint)((ParticleCount + ThreadGroupSize - 1) / ThreadGroupSize), 1, 1);
+        _context.Dispatch((uint)((_activeCount + ThreadGroupSize - 1) / ThreadGroupSize), 1, 1);
 
         ID3D11UnorderedAccessView* nullUav = null;
         _context.CSSetUnorderedAccessViews(0, 1, &nullUav, (uint*)null);
@@ -494,7 +530,7 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
 
         ID3D11ShaderResourceView* srv = _particleSrv.Handle;
         _context.VSSetShaderResources(0, 1, &srv);
-        _context.Draw(ParticleCount, 0);
+        _context.Draw((uint)_activeCount, 0);
 
         ID3D11ShaderResourceView* nullSrv = null;
         _context.VSSetShaderResources(0, 1, &nullSrv);
@@ -617,6 +653,10 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
             uint ShapeMode;
             uint ColorMode;
             float2 ScreenRes;
+            float SplatIntensity;
+            float SurfaceScale;
+            float _padA;
+            float _padB;
             row_major float4x4 Mvp;
         };
 
@@ -793,7 +833,7 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
             float life = saturate(1.0 - lifeT);
             float fadeIn = saturate(p.age * 4.0);
             float3 rgb = sanitize(colorFor(ColorMode, p.uv, ang, lifeT, p.seed));
-            o.color = float4(rgb * (0.5 * life * fadeIn), 1);
+            o.color = float4(rgb * (SplatIntensity * life * fadeIn), 1);
             return o;
         }
 
@@ -816,7 +856,8 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
 
         float4 SurfacePS(SurfOut i) : SV_Target
         {
-            float3 c = sanitize(Tex0.Sample(Samp, i.uv).rgb);
+            // Scale per surface layer -- additive front+back would otherwise blow out.
+            float3 c = sanitize(Tex0.Sample(Samp, i.uv).rgb) * SurfaceScale;
             return float4(c, 1.0);
         }
 

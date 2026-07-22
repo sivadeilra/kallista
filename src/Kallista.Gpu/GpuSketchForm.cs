@@ -55,29 +55,20 @@ public sealed class GpuSketchForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             BackColor = Color.FromArgb(18, 18, 22),
-            Padding = new Padding(10, 7, 10, 9),
+            Padding = new Padding(8, 5, 8, 6),
         };
 
         foreach (var option in configurable.Options)
         {
-            var label = new Label
-            {
-                Text = option.Name + ":",
-                ForeColor = Color.Gainsboro,
-                AutoSize = true,
-                Margin = new Padding(0, 6, 6, 0),
-            };
-
             var combo = new ComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(32, 32, 40),
                 ForeColor = Color.White,
-                Width = 170,
-                Margin = new Padding(0, 3, 22, 0),
+                Width = 150,
             };
             foreach (var choice in option.Choices)
                 combo.Items.Add(choice);
@@ -90,14 +81,62 @@ public sealed class GpuSketchForm : Form
                 _host.Focus();
             };
 
-            bar.Controls.Add(label);
-            bar.Controls.Add(combo);
+            bar.Controls.Add(MakeTile(option.Name, combo, out _));
             _firstCombo ??= combo;
+        }
+
+        foreach (var slider in configurable.Sliders)
+        {
+            var track = new TrackBar
+            {
+                Minimum = 0,
+                Maximum = slider.Steps,
+                TickStyle = TickStyle.None,
+                AutoSize = false,
+                Width = 150,
+                Height = 30,
+            };
+            int Pos(double v) => Math.Clamp(
+                (int)Math.Round((v - slider.Min) / (slider.Max - slider.Min) * slider.Steps), 0, slider.Steps);
+            double ValueAt(int pos) => slider.Min + (double)pos / slider.Steps * (slider.Max - slider.Min);
+            track.Value = Pos(slider.Default);
+
+            var captured = slider;
+            var tile = MakeTile($"{slider.Name}  {slider.Default.ToString(slider.Format)}", track, out var title);
+            track.ValueChanged += (_, _) =>
+            {
+                double v = ValueAt(track.Value);
+                title.Text = $"{captured.Name}  {v.ToString(captured.Format)}";
+                captured.OnChanged(v);
+            };
+            bar.Controls.Add(tile);
         }
 
         Controls.Add(bar);
         bar.BringToFront();
         _optionsBar = bar;
+    }
+
+    private static Panel MakeTile(string title, Control content, out Label titleLabel)
+    {
+        var tile = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.TopDown,
+            AutoSize = true,
+            WrapContents = false,
+            Margin = new Padding(4, 0, 8, 0),
+        };
+        var label = new Label
+        {
+            Text = title,
+            ForeColor = Color.Gainsboro,
+            AutoSize = true,
+            Margin = new Padding(1, 2, 1, 1),
+        };
+        tile.Controls.Add(label);
+        tile.Controls.Add(content);
+        titleLabel = label;
+        return tile;
     }
 
     private void OnFrameRendered(Kallista.Canvas.FrameInfo frame)
