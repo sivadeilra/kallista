@@ -7,5 +7,6 @@
     <Project Path="src/exhibits/Kallista.Exhibits.FlowField/Kallista.Exhibits.FlowField.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuFlowField/Kallista.Exhibits.GpuFlowField.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuFlowWorlds/Kallista.Exhibits.GpuFlowWorlds.csproj" />
+    <Project Path="src/exhibits/Kallista.Exhibits.GpuPhysarum/Kallista.Exhibits.GpuPhysarum.csproj" />
   </Folder>
 </Solution>
