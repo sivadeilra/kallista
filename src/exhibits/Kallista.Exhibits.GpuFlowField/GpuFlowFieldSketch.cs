@@ -16,12 +16,35 @@ namespace Kallista.Exhibits.GpuFlowField;
 /// trails, which a final tonemap pass grades into the swapchain. Nothing but the
 /// per-frame constants ever leaves the GPU.
 /// </summary>
-public sealed unsafe class GpuFlowFieldSketch : IGpuSketch
+public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
 {
     private const int ParticleCount = 1_500_000;
     private const int ThreadGroupSize = 256;
 
+    private static readonly string[] ColorModeNames =
+    {
+        "Direction",   // hue by flow direction
+        "Position",    // spatial spectrum
+        "Aurora",      // curated cosine palette
+        "Ember",       // age: hot to cool
+        "Ink",         // monochrome, form from density
+        "Confetti",    // per-particle random hue
+    };
+
     public string Title => "Kallista · GPU Flow Field";
+
+    private int _colorMode;
+
+    public IReadOnlyList<SketchOption> Options => new[]
+    {
+        new SketchOption
+        {
+            Name = "Color",
+            Choices = ColorModeNames,
+            DefaultIndex = 0,
+            OnSelected = i => _colorMode = i,
+        },
+    };
 
     private readonly Random _rng = new();
 
@@ -59,7 +82,8 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch
         public uint ParticleCount;
         public float TrailFade;
         public float Exposure;
-        public Vector2 Pad;
+        public uint ColorMode;
+        public float Pad;
     }
 
     private struct Particle
@@ -265,7 +289,8 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch
             ParticleCount = ParticleCount,
             TrailFade = 0.055f,
             Exposure = 1.35f,
-            Pad = Vector2.Zero,
+            ColorMode = (uint)_colorMode,
+            Pad = 0,
         };
 
         MappedSubresource mapped = default;
@@ -367,7 +392,8 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch
             uint ParticleCount;
             float TrailFade;
             float Exposure;
-            float2 _pad;
+            uint ColorMode;
+            float _pad;
         };
 
         struct Particle
@@ -434,6 +460,45 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch
             return c.z * lerp(float3(1, 1, 1), rgb, c.y);
         }
 
+        float3 palette(float t, float3 a, float3 b, float3 c, float3 d)
+        {
+            return a + b * cos(6.2831853 * (c * t + d));
+        }
+
+        float3 colorFor(uint mode, float2 uv, float ang, float lifeT, float seed)
+        {
+            if (mode == 0)
+            {
+                float hue = frac(ang / 6.2831853 + 0.55 + Time * 0.02);
+                return hsv2rgb(float3(hue, 0.72, 1.0));
+            }
+            if (mode == 1)
+            {
+                float hue = frac(uv.x * 0.5 + uv.y * 0.5 + Time * 0.02);
+                return hsv2rgb(float3(hue, 0.70, 1.0));
+            }
+            if (mode == 2)
+            {
+                float t = uv.y * 0.7 + 0.15 * sin(ang) + Time * 0.03;
+                return palette(t, float3(0.5, 0.5, 0.5), float3(0.5, 0.5, 0.5),
+                                  float3(1.0, 1.0, 1.0), float3(0.0, 0.33, 0.60)) * 1.1;
+            }
+            if (mode == 3)
+            {
+                float k = saturate(lifeT);
+                float3 hot = float3(1.8, 1.5, 0.9);
+                float3 mid = float3(1.3, 0.45, 0.12);
+                float3 cool = float3(0.35, 0.05, 0.12);
+                return k < 0.5 ? lerp(hot, mid, k * 2.0) : lerp(mid, cool, (k - 0.5) * 2.0);
+            }
+            if (mode == 4)
+            {
+                return float3(0.65, 0.78, 1.0);
+            }
+            float h = frac(seed + Time * 0.01);
+            return hsv2rgb(float3(h, 0.85, 1.0));
+        }
+
         [numthreads(256, 1, 1)]
         void SimulateCS(uint3 tid : SV_DispatchThreadID)
         {
@@ -482,16 +547,16 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch
         POut ParticleVS(uint vid : SV_VertexID)
         {
             Particle p = ParticlesRO[vid];
-            float2 ndc = float2(p.pos.x / Resolution.x * 2.0 - 1.0,
-                                1.0 - p.pos.y / Resolution.y * 2.0);
+            float2 uv = p.pos / Resolution;
+            float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
             POut o;
             o.pos = float4(ndc, 0, 1);
 
             float ang = atan2(p.vel.y, p.vel.x);
-            float hue = frac(ang / 6.2831853 + 0.55 + Time * 0.02);
-            float life = saturate(1.0 - p.age / max(p.maxAge, 0.001));
+            float lifeT = p.age / max(p.maxAge, 0.001);
+            float life = saturate(1.0 - lifeT);
             float fadeIn = saturate(p.age * 4.0);
-            float3 rgb = hsv2rgb(float3(hue, 0.72, 1.0));
+            float3 rgb = colorFor(ColorMode, uv, ang, lifeT, p.seed);
             float intensity = 0.5 * life * fadeIn;
             o.color = float4(rgb * intensity, 1);
             return o;

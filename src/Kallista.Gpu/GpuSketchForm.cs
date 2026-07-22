@@ -1,11 +1,15 @@
 namespace Kallista.Gpu;
 
+using System.Drawing;
+using Kallista.Canvas;
+
 /// <summary>
 /// A ready-to-run window for a fully GPU-resident <see cref="IGpuSketch"/>, with the
 /// same controls as the rest of the gallery:
 /// <list type="bullet">
 ///   <item><description><c>Space</c> — pause / resume</description></item>
 ///   <item><description><c>S</c> — save a PNG screenshot</description></item>
+///   <item><description><c>C</c> — cycle the first option (e.g. color mode)</description></item>
 ///   <item><description><c>F11</c> — toggle fullscreen</description></item>
 ///   <item><description><c>Esc</c> — exit</description></item>
 /// </list>
@@ -20,6 +24,8 @@ public sealed class GpuSketchForm : Form
     private double _fpsAccumulator;
     private int _fpsFrames;
     private double _displayFps;
+    private FlowLayoutPanel? _optionsBar;
+    private ComboBox? _firstCombo;
 
     public GpuSketchForm(IGpuSketch sketch)
     {
@@ -37,6 +43,61 @@ public sealed class GpuSketchForm : Form
         _host.FrameRendered += OnFrameRendered;
         _host.ScreenshotSaved += OnScreenshotSaved;
         Controls.Add(_host);
+
+        if (sketch is IConfigurableSketch configurable && configurable.Options.Count > 0)
+            BuildOptionsBar(configurable);
+    }
+
+    private void BuildOptionsBar(IConfigurableSketch configurable)
+    {
+        var bar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            BackColor = Color.FromArgb(18, 18, 22),
+            Padding = new Padding(10, 7, 10, 9),
+        };
+
+        foreach (var option in configurable.Options)
+        {
+            var label = new Label
+            {
+                Text = option.Name + ":",
+                ForeColor = Color.Gainsboro,
+                AutoSize = true,
+                Margin = new Padding(0, 6, 6, 0),
+            };
+
+            var combo = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(32, 32, 40),
+                ForeColor = Color.White,
+                Width = 170,
+                Margin = new Padding(0, 3, 22, 0),
+            };
+            foreach (var choice in option.Choices)
+                combo.Items.Add(choice);
+            combo.SelectedIndex = Math.Clamp(option.DefaultIndex, 0, Math.Max(0, option.Choices.Count - 1));
+
+            var captured = option;
+            combo.SelectedIndexChanged += (_, _) =>
+            {
+                captured.OnSelected(combo.SelectedIndex);
+                _host.Focus();
+            };
+
+            bar.Controls.Add(label);
+            bar.Controls.Add(combo);
+            _firstCombo ??= combo;
+        }
+
+        Controls.Add(bar);
+        bar.BringToFront();
+        _optionsBar = bar;
     }
 
     private void OnFrameRendered(Kallista.Canvas.FrameInfo frame)
@@ -87,11 +148,23 @@ public sealed class GpuSketchForm : Form
                 e.Handled = true;
                 break;
 
+            case Keys.C:
+                CycleFirstOption();
+                e.Handled = true;
+                break;
+
             case Keys.F11:
                 ToggleFullscreen();
                 e.Handled = true;
                 break;
         }
+    }
+
+    private void CycleFirstOption()
+    {
+        if (_firstCombo is not { Items.Count: > 0 } combo)
+            return;
+        combo.SelectedIndex = (combo.SelectedIndex + 1) % combo.Items.Count;
     }
 
     private void SaveScreenshot()
@@ -110,6 +183,8 @@ public sealed class GpuSketchForm : Form
         {
             _windowedBorder = FormBorderStyle;
             _windowedState = WindowState;
+            if (_optionsBar is not null)
+                _optionsBar.Visible = false;
             FormBorderStyle = FormBorderStyle.None;
             WindowState = FormWindowState.Normal;
             WindowState = FormWindowState.Maximized;
@@ -119,6 +194,8 @@ public sealed class GpuSketchForm : Form
         {
             FormBorderStyle = _windowedBorder;
             WindowState = _windowedState;
+            if (_optionsBar is not null)
+                _optionsBar.Visible = true;
             _isFullscreen = false;
         }
     }
