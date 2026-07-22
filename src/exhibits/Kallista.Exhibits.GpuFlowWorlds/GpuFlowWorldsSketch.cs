@@ -23,7 +23,7 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
     private const int GridN = 256;        // surface tessellation (GridN x GridN quads)
     private const int GridW = GridN + 1;
 
-    private static readonly string[] ShapeNames = { "Torus", "Sphere", "Trefoil" };
+    private static readonly string[] ShapeNames = { "Torus", "Sphere", "Trefoil", "Klein" };
     private static readonly string[] ColorModeNames =
     {
         "Direction", "Position", "Aurora", "Ember", "Ink", "Confetti",
@@ -861,6 +861,19 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
                 float3 B = cross(T, N);
                 float a = uv.x * TAU;
                 return s * c + rad * (cos(a) * N + sin(a) * B);
+            }
+            if (mode == 3)
+            {
+                // Klein bottle, figure-8 immersion. The figure-8 cross-section makes
+                // a half-twist around the loop, so the surface is non-orientable and
+                // doubly-periodic (fits the toroidal UV trail).
+                float uu = uv.x * TAU;   // around the main loop
+                float vv = uv.y * TAU;   // around the figure-8 cross-section
+                float s = 0.36, R = 2.2;
+                float cu = cos(uu * 0.5), su = sin(uu * 0.5);
+                float rad2 = R + cu * sin(vv) - su * sin(2.0 * vv);
+                float3 p = float3(rad2 * cos(uu), rad2 * sin(uu), su * sin(vv) + cu * sin(2.0 * vv));
+                return s * p;
             }
             // Torus (default)
             float a = uv.x * TAU;   // around the tube
