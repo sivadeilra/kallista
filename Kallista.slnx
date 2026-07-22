@@ -1,8 +1,10 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Kallista.Canvas/Kallista.Canvas.csproj" />
+    <Project Path="src/Kallista.Gpu/Kallista.Gpu.csproj" />
   </Folder>
   <Folder Name="/src/exhibits/">
     <Project Path="src/exhibits/Kallista.Exhibits.FlowField/Kallista.Exhibits.FlowField.csproj" />
+    <Project Path="src/exhibits/Kallista.Exhibits.GpuFlowField/Kallista.Exhibits.GpuFlowField.csproj" />
   </Folder>
 </Solution>
