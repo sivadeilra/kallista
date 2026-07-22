@@ -830,6 +830,14 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
         }
 
         // ---- Parametric world surfaces S(u,v) -> object-space position ----
+        // ---- Parametric world surfaces S(u,v) -> object-space position ----
+        // The (2,3) torus knot: winds an implied torus, so strands stay open.
+        float3 trefoilCurve(float t)
+        {
+            float R = 2.0 + cos(3.0 * t);
+            return float3(R * cos(2.0 * t), R * sin(2.0 * t), sin(3.0 * t));
+        }
+
         float3 surfacePos(uint mode, float2 uv)
         {
             if (mode == 1)
@@ -840,21 +848,16 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
             }
             if (mode == 2)
             {
-                // Trefoil knot swept into a tube using an analytic Frenet frame.
-                // The frame is a pure function of t, so it closes seamlessly at the v-seam.
+                // Tube swept along the knot with a finite-difference Frenet frame
+                // (pure function of t, so it closes seamlessly at the v-seam).
                 float t = uv.y * TAU;
-                float s = 0.34, rad = 0.24;
-                float3 c   = float3(sin(t) + 2.0 * sin(2.0 * t),
-                                    cos(t) - 2.0 * cos(2.0 * t),
-                                    -sin(3.0 * t));
-                float3 dc  = float3(cos(t) + 4.0 * cos(2.0 * t),
-                                    -sin(t) + 4.0 * sin(2.0 * t),
-                                    -3.0 * cos(3.0 * t));
-                float3 ddc = float3(-sin(t) - 8.0 * sin(2.0 * t),
-                                    -cos(t) + 8.0 * cos(2.0 * t),
-                                    9.0 * sin(3.0 * t));
-                float3 T = normalize(dc);
-                float3 N = normalize(ddc - dot(ddc, T) * T);
+                float s = 0.38, rad = 0.15, h = 0.01;
+                float3 c  = trefoilCurve(t);
+                float3 cp = trefoilCurve(t + h);
+                float3 cm = trefoilCurve(t - h);
+                float3 T = normalize(cp - cm);
+                float3 acc = cp - 2.0 * c + cm;          // proportional to c''
+                float3 N = normalize(acc - dot(acc, T) * T);
                 float3 B = cross(T, N);
                 float a = uv.x * TAU;
                 return s * c + rad * (cos(a) * N + sin(a) * B);
