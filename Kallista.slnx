@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Kallista.Canvas/Kallista.Canvas.csproj" />
+  </Folder>
+  <Folder Name="/src/exhibits/">
+    <Project Path="src/exhibits/Kallista.Exhibits.FlowField/Kallista.Exhibits.FlowField.csproj" />
+  </Folder>
+</Solution>

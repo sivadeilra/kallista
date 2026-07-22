@@ -1,0 +1,12 @@
+# Build output
+bin/
+obj/
+
+# Rider / VS
+.vs/
+.idea/
+*.user
+
+# Local artifacts
+[Ll]ogs/
+*.log
