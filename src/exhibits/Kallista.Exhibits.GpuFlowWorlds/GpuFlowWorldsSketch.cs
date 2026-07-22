@@ -23,7 +23,7 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
     private const int GridN = 256;        // surface tessellation (GridN x GridN quads)
     private const int GridW = GridN + 1;
 
-    private static readonly string[] ShapeNames = { "Torus", "Sphere" };
+    private static readonly string[] ShapeNames = { "Torus", "Sphere", "Trefoil" };
     private static readonly string[] ColorModeNames =
     {
         "Direction", "Position", "Aurora", "Ember", "Ink", "Confetti",
@@ -837,6 +837,27 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
                 float lat = uv.y * 3.14159265;
                 float lon = uv.x * TAU;
                 return 1.15 * float3(sin(lat) * cos(lon), cos(lat), sin(lat) * sin(lon));
+            }
+            if (mode == 2)
+            {
+                // Trefoil knot swept into a tube using an analytic Frenet frame.
+                // The frame is a pure function of t, so it closes seamlessly at the v-seam.
+                float t = uv.y * TAU;
+                float s = 0.34, rad = 0.24;
+                float3 c   = float3(sin(t) + 2.0 * sin(2.0 * t),
+                                    cos(t) - 2.0 * cos(2.0 * t),
+                                    -sin(3.0 * t));
+                float3 dc  = float3(cos(t) + 4.0 * cos(2.0 * t),
+                                    -sin(t) + 4.0 * sin(2.0 * t),
+                                    -3.0 * cos(3.0 * t));
+                float3 ddc = float3(-sin(t) - 8.0 * sin(2.0 * t),
+                                    -cos(t) + 8.0 * cos(2.0 * t),
+                                    9.0 * sin(3.0 * t));
+                float3 T = normalize(dc);
+                float3 N = normalize(ddc - dot(ddc, T) * T);
+                float3 B = cross(T, N);
+                float a = uv.x * TAU;
+                return s * c + rad * (cos(a) * N + sin(a) * B);
             }
             // Torus (default)
             float a = uv.x * TAU;   // around the tube
