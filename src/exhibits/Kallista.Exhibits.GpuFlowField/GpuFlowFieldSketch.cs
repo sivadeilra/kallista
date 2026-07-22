@@ -12,10 +12,9 @@ namespace Kallista.Exhibits.GpuFlowField;
 /// structured buffer; a compute shader advances them each frame through a
 /// divergence-free curl-noise field (so the motion reads as an incompressible
 /// fluid). The particles are drawn as additive points into a floating-point HDR
-/// accumulation texture whose contents gently fade every frame, building luminous
-/// trails. A bright-pass + separable Gaussian bloom adds a soft glow, and a final
-/// tonemap/vignette pass grades the result into the swapchain. Nothing but the
-/// per-frame constants ever leaves the GPU.
+/// accumulation buffer that is faded, clamped and sanitized each frame (so a
+/// non-finite value can never persist), then bloomed and tonemapped to the
+/// swapchain. Nothing but the per-frame constants ever leaves the GPU.
 /// </summary>
 public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
 {
@@ -55,7 +54,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
     private ComPtr<ID3D11ComputeShader> _simCs;
     private ComPtr<ID3D11VertexShader> _fullscreenVs;
     private ComPtr<ID3D11VertexShader> _particleVs;
-    private ComPtr<ID3D11PixelShader> _fadePs;
+    private ComPtr<ID3D11PixelShader> _fadeClampPs;
     private ComPtr<ID3D11PixelShader> _particlePs;
     private ComPtr<ID3D11PixelShader> _brightPs;
     private ComPtr<ID3D11PixelShader> _blurHPs;
@@ -68,12 +67,16 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
     private ComPtr<ID3D11Buffer> _cb;
 
     private ComPtr<ID3D11BlendState> _additiveBlend;
-    private ComPtr<ID3D11BlendState> _fadeBlend;
     private ComPtr<ID3D11SamplerState> _sampler;
 
-    private ComPtr<ID3D11Texture2D> _accumTex;
-    private ComPtr<ID3D11RenderTargetView> _accumRtv;
-    private ComPtr<ID3D11ShaderResourceView> _accumSrv;
+    // Ping-pong HDR accumulation: read one, fade+draw into the other, then swap.
+    private ComPtr<ID3D11Texture2D> _accumTexA;
+    private ComPtr<ID3D11RenderTargetView> _accumRtvA;
+    private ComPtr<ID3D11ShaderResourceView> _accumSrvA;
+    private ComPtr<ID3D11Texture2D> _accumTexB;
+    private ComPtr<ID3D11RenderTargetView> _accumRtvB;
+    private ComPtr<ID3D11ShaderResourceView> _accumSrvB;
+    private bool _readIsA = true;
 
     // Half-resolution ping-pong targets for the bloom blur.
     private ComPtr<ID3D11Texture2D> _bloomTexA;
@@ -124,7 +127,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         CompileShaders(ctx);
         CreateParticleBuffer(ctx);
         CreateConstantBuffer();
-        CreateBlendStates();
+        CreateBlendState();
         CreateSampler();
         CreateSizedResources(ctx);
     }
@@ -134,7 +137,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         byte[] cs = ctx.Compile(ShaderSource, "SimulateCS", "cs_5_0");
         byte[] fsVs = ctx.Compile(ShaderSource, "FullscreenVS", "vs_5_0");
         byte[] pVs = ctx.Compile(ShaderSource, "ParticleVS", "vs_5_0");
-        byte[] fadePs = ctx.Compile(ShaderSource, "FadePS", "ps_5_0");
+        byte[] fadeClampPs = ctx.Compile(ShaderSource, "FadeClampPS", "ps_5_0");
         byte[] pPs = ctx.Compile(ShaderSource, "ParticlePS", "ps_5_0");
         byte[] brightPs = ctx.Compile(ShaderSource, "BrightPS", "ps_5_0");
         byte[] blurHPs = ctx.Compile(ShaderSource, "BlurHPS", "ps_5_0");
@@ -147,8 +150,8 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
             SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)fsVs.Length, (ID3D11ClassLinkage*)null, _fullscreenVs.GetAddressOf()));
         fixed (byte* p = pVs)
             SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)pVs.Length, (ID3D11ClassLinkage*)null, _particleVs.GetAddressOf()));
-        fixed (byte* p = fadePs)
-            SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)fadePs.Length, (ID3D11ClassLinkage*)null, _fadePs.GetAddressOf()));
+        fixed (byte* p = fadeClampPs)
+            SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)fadeClampPs.Length, (ID3D11ClassLinkage*)null, _fadeClampPs.GetAddressOf()));
         fixed (byte* p = pPs)
             SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)pPs.Length, (ID3D11ClassLinkage*)null, _particlePs.GetAddressOf()));
         fixed (byte* p = brightPs)
@@ -223,7 +226,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         SilkMarshal.ThrowHResult(_device.CreateBuffer(&desc, (SubresourceData*)null, _cb.GetAddressOf()));
     }
 
-    private void CreateBlendStates()
+    private void CreateBlendState()
     {
         var additive = new BlendDesc();
         additive.RenderTarget[0].BlendEnable = 1;
@@ -235,17 +238,6 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         additive.RenderTarget[0].BlendOpAlpha = BlendOp.Add;
         additive.RenderTarget[0].RenderTargetWriteMask = (byte)ColorWriteEnable.All;
         SilkMarshal.ThrowHResult(_device.CreateBlendState(&additive, _additiveBlend.GetAddressOf()));
-
-        var fade = new BlendDesc();
-        fade.RenderTarget[0].BlendEnable = 1;
-        fade.RenderTarget[0].SrcBlend = Blend.Zero;
-        fade.RenderTarget[0].DestBlend = Blend.InvSrcAlpha;
-        fade.RenderTarget[0].BlendOp = BlendOp.Add;
-        fade.RenderTarget[0].SrcBlendAlpha = Blend.Zero;
-        fade.RenderTarget[0].DestBlendAlpha = Blend.InvSrcAlpha;
-        fade.RenderTarget[0].BlendOpAlpha = BlendOp.Add;
-        fade.RenderTarget[0].RenderTargetWriteMask = (byte)ColorWriteEnable.All;
-        SilkMarshal.ThrowHResult(_device.CreateBlendState(&fade, _fadeBlend.GetAddressOf()));
     }
 
     private void CreateSampler()
@@ -294,9 +286,12 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
 
     private void CreateSizedResources(GpuContext ctx)
     {
-        _accumSrv.Dispose(); _accumSrv = default;
-        _accumRtv.Dispose(); _accumRtv = default;
-        _accumTex.Dispose(); _accumTex = default;
+        _accumSrvA.Dispose(); _accumSrvA = default;
+        _accumRtvA.Dispose(); _accumRtvA = default;
+        _accumTexA.Dispose(); _accumTexA = default;
+        _accumSrvB.Dispose(); _accumSrvB = default;
+        _accumRtvB.Dispose(); _accumRtvB = default;
+        _accumTexB.Dispose(); _accumTexB = default;
         _bloomSrvA.Dispose(); _bloomSrvA = default;
         _bloomRtvA.Dispose(); _bloomRtvA = default;
         _bloomTexA.Dispose(); _bloomTexA = default;
@@ -304,7 +299,9 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         _bloomRtvB.Dispose(); _bloomRtvB = default;
         _bloomTexB.Dispose(); _bloomTexB = default;
 
-        _accumTex = CreateColorTarget(ctx.Width, ctx.Height, out _accumRtv, out _accumSrv);
+        _accumTexA = CreateColorTarget(ctx.Width, ctx.Height, out _accumRtvA, out _accumSrvA);
+        _accumTexB = CreateColorTarget(ctx.Width, ctx.Height, out _accumRtvB, out _accumSrvB);
+        _readIsA = true;
 
         _bloomWidth = Math.Max(1, (ctx.Width + 1) / 2);
         _bloomHeight = Math.Max(1, (ctx.Height + 1) / 2);
@@ -312,7 +309,8 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         _bloomTexB = CreateColorTarget(_bloomWidth, _bloomHeight, out _bloomRtvB, out _bloomSrvB);
 
         float* black = stackalloc float[4] { 0, 0, 0, 0 };
-        _context.ClearRenderTargetView(_accumRtv, black);
+        _context.ClearRenderTargetView(_accumRtvA, black);
+        _context.ClearRenderTargetView(_accumRtvB, black);
     }
 
     public void Render(GpuContext ctx, FrameInfo frame)
@@ -326,14 +324,20 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
 
         SimulateParticles();
 
-        SetViewport(ctx.Width, ctx.Height);
-        FadeAccumulation();
-        DrawParticles();
-
-        Bloom();
+        ID3D11ShaderResourceView* readSrv = _readIsA ? _accumSrvA.Handle : _accumSrvB.Handle;
+        ID3D11RenderTargetView* writeRtv = _readIsA ? _accumRtvB.Handle : _accumRtvA.Handle;
+        ID3D11ShaderResourceView* writeSrv = _readIsA ? _accumSrvB.Handle : _accumSrvA.Handle;
 
         SetViewport(ctx.Width, ctx.Height);
-        Composite(ctx);
+        FadeClamp(writeRtv, readSrv);
+        DrawParticles(writeRtv);
+
+        Bloom(writeSrv);
+
+        SetViewport(ctx.Width, ctx.Height);
+        Composite(ctx, writeSrv);
+
+        _readIsA = !_readIsA;
     }
 
     private void UpdateConstants(GpuContext ctx, FrameInfo frame)
@@ -379,22 +383,21 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         _context.CSSetShader((ID3D11ComputeShader*)null, (ID3D11ClassInstance**)null, 0);
     }
 
-    private void FadeAccumulation()
+    /// <summary>Fade the previous frame while clamping and sanitizing, into the write target.</summary>
+    private void FadeClamp(ID3D11RenderTargetView* target, ID3D11ShaderResourceView* source)
     {
-        ID3D11RenderTargetView* rtv = _accumRtv.Handle;
-        _context.OMSetRenderTargets(1, &rtv, (ID3D11DepthStencilView*)null);
-        _context.OMSetBlendState(_fadeBlend, (float*)null, 0xffffffff);
+        _context.OMSetBlendState((ID3D11BlendState*)null, (float*)null, 0xffffffff);
         _context.IASetInputLayout((ID3D11InputLayout*)null);
         _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3DPrimitiveTopologyTrianglelist);
         _context.VSSetShader(_fullscreenVs, (ID3D11ClassInstance**)null, 0);
-        _context.PSSetShader(_fadePs, (ID3D11ClassInstance**)null, 0);
-        _context.Draw(3, 0);
+        ID3D11SamplerState* samp = _sampler.Handle;
+        _context.PSSetSamplers(0, 1, &samp);
+        FullscreenPass(_fadeClampPs, target, source);
     }
 
-    private void DrawParticles()
+    private void DrawParticles(ID3D11RenderTargetView* target)
     {
-        ID3D11RenderTargetView* rtv = _accumRtv.Handle;
-        _context.OMSetRenderTargets(1, &rtv, (ID3D11DepthStencilView*)null);
+        _context.OMSetRenderTargets(1, &target, (ID3D11DepthStencilView*)null);
         _context.OMSetBlendState(_additiveBlend, (float*)null, 0xffffffff);
         _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3DPrimitiveTopologyPointlist);
         _context.VSSetShader(_particleVs, (ID3D11ClassInstance**)null, 0);
@@ -409,7 +412,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
     }
 
     /// <summary>Bright-pass the accumulation into half-res, then blur it horizontally and vertically.</summary>
-    private void Bloom()
+    private void Bloom(ID3D11ShaderResourceView* accumSource)
     {
         SetViewport(_bloomWidth, _bloomHeight);
         _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3DPrimitiveTopologyTrianglelist);
@@ -420,7 +423,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         _context.PSSetSamplers(0, 1, &samp);
 
         // Bright pass: accum -> bloomA
-        FullscreenPass(_brightPs, _bloomRtvA.Handle, _accumSrv.Handle);
+        FullscreenPass(_brightPs, _bloomRtvA.Handle, accumSource);
         // Horizontal blur: bloomA -> bloomB
         FullscreenPass(_blurHPs, _bloomRtvB.Handle, _bloomSrvA.Handle);
         // Vertical blur: bloomB -> bloomA
@@ -438,7 +441,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         _context.PSSetShaderResources(0, 1, &nullSrv);
     }
 
-    private void Composite(GpuContext ctx)
+    private void Composite(GpuContext ctx, ID3D11ShaderResourceView* accumSource)
     {
         ID3D11RenderTargetView* backbuffer = ctx.BackbufferRtv.Handle;
         _context.OMSetRenderTargets(1, &backbuffer, (ID3D11DepthStencilView*)null);
@@ -447,10 +450,9 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         _context.VSSetShader(_fullscreenVs, (ID3D11ClassInstance**)null, 0);
         _context.PSSetShader(_tonemapPs, (ID3D11ClassInstance**)null, 0);
 
-        ID3D11ShaderResourceView* accum = _accumSrv.Handle;
         ID3D11ShaderResourceView* bloom = _bloomSrvA.Handle;
         ID3D11SamplerState* samp = _sampler.Handle;
-        _context.PSSetShaderResources(0, 1, &accum);
+        _context.PSSetShaderResources(0, 1, &accumSource);
         _context.PSSetShaderResources(1, 1, &bloom);
         _context.PSSetSamplers(0, 1, &samp);
         _context.Draw(3, 0);
@@ -468,11 +470,13 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         _bloomSrvA.Dispose();
         _bloomRtvA.Dispose();
         _bloomTexA.Dispose();
-        _accumSrv.Dispose();
-        _accumRtv.Dispose();
-        _accumTex.Dispose();
+        _accumSrvB.Dispose();
+        _accumRtvB.Dispose();
+        _accumTexB.Dispose();
+        _accumSrvA.Dispose();
+        _accumRtvA.Dispose();
+        _accumTexA.Dispose();
         _sampler.Dispose();
-        _fadeBlend.Dispose();
         _additiveBlend.Dispose();
         _cb.Dispose();
         _particleSrv.Dispose();
@@ -483,7 +487,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
         _blurHPs.Dispose();
         _brightPs.Dispose();
         _particlePs.Dispose();
-        _fadePs.Dispose();
+        _fadeClampPs.Dispose();
         _particleVs.Dispose();
         _fullscreenVs.Dispose();
         _simCs.Dispose();
@@ -521,6 +525,17 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
 
         RWStructuredBuffer<Particle> ParticlesRW : register(u0);
         StructuredBuffer<Particle> ParticlesRO : register(t0);
+
+        // Replace NaN/negatives with 0 and clamp to a finite ceiling. The
+        // (c > 0) test is false for NaN, so this reliably kills non-finite values
+        // and keeps the HDR accumulation from ever getting permanently stuck.
+        float3 sanitize(float3 c)
+        {
+            return float3(
+                c.x > 0.0 ? min(c.x, 32.0) : 0.0,
+                c.y > 0.0 ? min(c.y, 32.0) : 0.0,
+                c.z > 0.0 ? min(c.z, 32.0) : 0.0);
+        }
 
         float hash11(float n) { return frac(sin(n * 127.1) * 43758.5453123); }
 
@@ -620,15 +635,18 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
 
             Particle p = ParticlesRW[i];
             float2 dir = curl(p.pos * NoiseScale, Time * FieldEvolution);
-            float2 v = normalize(dir + float2(1e-5, 1e-5)) * Speed;
-            p.vel = v;
-            p.pos += v * Dt;
+            float len = length(dir);
+            float2 d = len > 1e-6 ? dir / len : float2(1.0, 0.0); // avoid normalize(0) -> NaN
+            p.vel = d * Speed;
+            p.pos += p.vel * Dt;
             p.age += Dt;
 
-            bool dead = p.age > p.maxAge ||
-                        p.pos.x < 0.0 || p.pos.x > Resolution.x ||
-                        p.pos.y < 0.0 || p.pos.y > Resolution.y;
-            if (dead)
+            // Written as the negation of "alive" so NaN (all comparisons false)
+            // is treated as dead and respawned, letting a bad particle self-heal.
+            bool alive = p.age <= p.maxAge &&
+                         p.pos.x >= 0.0 && p.pos.x <= Resolution.x &&
+                         p.pos.y >= 0.0 && p.pos.y <= Resolution.y;
+            if (!alive)
             {
                 float s = p.seed;
                 p.pos = float2(hash11(s + Time), hash11(s * 1.7 + Time * 0.3)) * Resolution;
@@ -650,9 +668,15 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
             return o;
         }
 
-        float4 FadePS(FSOut i) : SV_Target
+        Texture2D Tex0 : register(t0);
+        Texture2D Tex1 : register(t1);
+        SamplerState Samp : register(s0);
+
+        // Fade the previous accumulation while clamping/sanitizing it.
+        float4 FadeClampPS(FSOut i) : SV_Target
         {
-            return float4(0, 0, 0, TrailFade);
+            float3 c = sanitize(Tex0.Sample(Samp, i.uv).rgb);
+            return float4(c * (1.0 - TrailFade), 1.0);
         }
 
         struct POut { float4 pos : SV_Position; float4 color : COLOR0; };
@@ -669,7 +693,7 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
             float lifeT = p.age / max(p.maxAge, 0.001);
             float life = saturate(1.0 - lifeT);
             float fadeIn = saturate(p.age * 4.0);
-            float3 rgb = colorFor(ColorMode, uv, ang, lifeT, p.seed);
+            float3 rgb = sanitize(colorFor(ColorMode, uv, ang, lifeT, p.seed));
             float intensity = 0.5 * life * fadeIn;
             o.color = float4(rgb * intensity, 1);
             return o;
@@ -677,14 +701,10 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
 
         float4 ParticlePS(POut i) : SV_Target { return i.color; }
 
-        Texture2D Tex0 : register(t0);
-        Texture2D Tex1 : register(t1);
-        SamplerState Samp : register(s0);
-
         // Soft bright-pass: keep the luminous cores, let the dark field fall away.
         float4 BrightPS(FSOut i) : SV_Target
         {
-            float3 c = Tex0.Sample(Samp, i.uv).rgb;
+            float3 c = sanitize(Tex0.Sample(Samp, i.uv).rgb);
             float luma = max(c.r, max(c.g, c.b));
             float knee = smoothstep(BloomThreshold, BloomThreshold * 2.0 + 0.001, luma);
             return float4(c * knee, 1.0);
@@ -717,8 +737,8 @@ public sealed unsafe class GpuFlowFieldSketch : IGpuSketch, IConfigurableSketch
 
         float4 TonemapPS(FSOut i) : SV_Target
         {
-            float3 acc = Tex0.Sample(Samp, i.uv).rgb;
-            float3 bloom = Tex1.Sample(Samp, i.uv).rgb;
+            float3 acc = sanitize(Tex0.Sample(Samp, i.uv).rgb);
+            float3 bloom = sanitize(Tex1.Sample(Samp, i.uv).rgb);
             float3 hdr = (acc + bloom * BloomStrength) * Exposure;
             float3 mapped = 1.0 - exp(-hdr);
             mapped = pow(max(mapped, 0.0), 1.0 / 2.2);
