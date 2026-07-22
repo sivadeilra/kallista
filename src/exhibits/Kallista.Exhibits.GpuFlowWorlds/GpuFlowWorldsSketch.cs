@@ -15,7 +15,7 @@ namespace Kallista.Exhibits.GpuFlowWorlds;
 /// luminous ghost you can see straight through. An auto-tumbling camera turns it.
 /// Changing the world shape kills the particles and restarts.
 /// </summary>
-public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
+public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch, IPointerSketch
 {
     private const int MaxParticles = 2_000_000;
     private const int ThreadGroupSize = 256;
@@ -44,8 +44,14 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
     private float _exposure = 0.8f;
     private float _bloomStrength = 0.8f;
 
-    // Accumulated tumble angles (integrated so rate changes never jump).
-    private float _angX, _angY, _angZ;
+    // World orientation as a quaternion, driven by auto-tumble and/or the mouse.
+    private Quaternion _orientation = Quaternion.Identity;
+    private bool _tumbleActive = true;
+    private bool _dragging;
+    private float _idleSeconds;
+    private Vector3 _dragStartVec;
+    private Quaternion _dragStartOrient = Quaternion.Identity;
+    private const float ResumeTumbleAfterSeconds = 60f;
 
     public IReadOnlyList<SketchOption> Options => new[]
     {
@@ -453,13 +459,26 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
         float dt = (float)Math.Clamp(frame.DeltaSeconds, 0, 1.0 / 20);
         float aspect = ctx.Height > 0 ? (float)ctx.Width / ctx.Height : 1f;
 
-        // Integrate tumble so changing the rate never causes a jump.
-        _angX += 0.17f * _tumbleRate * dt;
-        _angY += 0.23f * _tumbleRate * dt;
-        _angZ += 0.11f * _tumbleRate * dt;
-        var model = Matrix4x4.CreateRotationX(_angX)
-                  * Matrix4x4.CreateRotationY(_angY)
-                  * Matrix4x4.CreateRotationZ(_angZ);
+        // After a spell with no mouse input, auto-tumble resumes from wherever we are.
+        if (!_dragging)
+        {
+            _idleSeconds += dt;
+            if (_idleSeconds >= ResumeTumbleAfterSeconds)
+                _tumbleActive = true;
+        }
+
+        // Integrate tumble as small incremental rotations so rate changes and the
+        // hand-off with the mouse are always smooth (no jumps, no gimbal lock).
+        if (_tumbleActive && !_dragging)
+        {
+            var rx = Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.17f * _tumbleRate * dt);
+            var ry = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.23f * _tumbleRate * dt);
+            var rz = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 0.11f * _tumbleRate * dt);
+            var dq = Quaternion.Concatenate(Quaternion.Concatenate(rx, ry), rz);
+            _orientation = Quaternion.Normalize(Quaternion.Concatenate(_orientation, dq));
+        }
+
+        var model = Matrix4x4.CreateFromQuaternion(_orientation);
         var view = Matrix4x4.CreateLookAt(new Vector3(0, 0, 3.3f), Vector3.Zero, Vector3.UnitY);
         var proj = Matrix4x4.CreatePerspectiveFieldOfView(50f * MathF.PI / 180f, aspect, 0.1f, 100f);
         var mvp = model * view * proj;
@@ -634,6 +653,54 @@ public sealed unsafe class GpuFlowWorldsSketch : IGpuSketch, IConfigurableSketch
         _splatVs.Dispose();
         _fullscreenVs.Dispose();
         _simCs.Dispose();
+    }
+
+    // ---- Arcball mouse control ----
+    public void PointerDown(float x, float y, int width, int height)
+    {
+        _dragging = true;
+        _tumbleActive = false;
+        _idleSeconds = 0;
+        _dragStartVec = ArcballVector(x, y, width, height);
+        _dragStartOrient = _orientation;
+    }
+
+    public void PointerDrag(float x, float y, int width, int height)
+    {
+        if (!_dragging)
+            return;
+        _idleSeconds = 0;
+        Vector3 v = ArcballVector(x, y, width, height);
+        Quaternion drag = RotationBetween(_dragStartVec, v);
+        _orientation = Quaternion.Normalize(Quaternion.Concatenate(_dragStartOrient, drag));
+    }
+
+    public void PointerUp()
+    {
+        _dragging = false;
+        _idleSeconds = 0; // idle countdown to auto-tumble starts now
+    }
+
+    // Map a screen point onto the virtual arcball sphere (z toward the viewer).
+    private static Vector3 ArcballVector(float x, float y, int width, int height)
+    {
+        float nx = 2f * x / width - 1f;
+        float ny = 1f - 2f * y / height;
+        float d = nx * nx + ny * ny;
+        if (d <= 1f)
+            return new Vector3(nx, ny, MathF.Sqrt(1f - d));
+        float inv = 1f / MathF.Sqrt(d);
+        return new Vector3(nx * inv, ny * inv, 0f);
+    }
+
+    private static Quaternion RotationBetween(Vector3 a, Vector3 b)
+    {
+        Vector3 axis = Vector3.Cross(a, b);
+        float len = axis.Length();
+        if (len < 1e-6f)
+            return Quaternion.Identity;
+        float dot = Math.Clamp(Vector3.Dot(a, b), -1f, 1f);
+        return Quaternion.CreateFromAxisAngle(axis / len, MathF.Acos(dot));
     }
 
     private const string ShaderSource = """

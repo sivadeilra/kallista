@@ -85,6 +85,34 @@ public sealed unsafe class D3D11SketchHost : Control
     protected override void OnPaintBackground(PaintEventArgs pevent) { }
     protected override void OnPaint(PaintEventArgs e) { }
 
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        Focus();
+        if (e.Button == MouseButtons.Left && _sketch is IPointerSketch ps)
+        {
+            Capture = true;
+            ps.PointerDown(e.X, e.Y, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if ((e.Button & MouseButtons.Left) != 0 && _sketch is IPointerSketch ps)
+            ps.PointerDrag(e.X, e.Y, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left && _sketch is IPointerSketch ps)
+        {
+            Capture = false;
+            ps.PointerUp();
+        }
+    }
+
     private void InitializeDevice()
     {
         // The non-obsolete GetApi overload takes an INativeWindow from Silk.NET.Windowing,
