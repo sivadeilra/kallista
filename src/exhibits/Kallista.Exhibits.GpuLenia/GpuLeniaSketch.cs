@@ -23,13 +23,13 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
 
     public string Title => "Kallista · Lenia";
 
-    private static readonly string[] SpeciesNames = { "Orbium", "Soup", "Coral", "Rings" };
+    private static readonly string[] SpeciesNames = { "Coral", "Soup", "Rings", "Nova" };
     private static readonly string[] ColorNames = { "Inferno", "Ice", "Spectrum", "Emerald" };
 
     private int _colorMode;
     private float _r = 13f;
-    private float _mu = 0.15f;
-    private float _sigma = 0.017f;
+    private float _mu = 0.30f;
+    private float _sigma = 0.050f;
     private float _dt = 0.10f;
     private Vector4 _beta = new(1, 0, 0, 0);
     private uint _shells = 1;
@@ -91,8 +91,8 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     public IReadOnlyList<SketchSlider> Sliders => new[]
     {
         new SketchSlider { Name = "Radius", Min = 6, Max = MaxR, Default = 13, Steps = MaxR - 6, Format = "0", OnChanged = v => _r = (float)v },
-        new SketchSlider { Name = "Center", Min = 0.05, Max = 0.35, Default = 0.15, Format = "0.000", OnChanged = v => _mu = (float)v },
-        new SketchSlider { Name = "Width", Min = 0.005, Max = 0.05, Default = 0.017, Format = "0.000", OnChanged = v => _sigma = (float)v },
+        new SketchSlider { Name = "Center", Min = 0.05, Max = 0.45, Default = 0.30, Format = "0.000", OnChanged = v => _mu = (float)v },
+        new SketchSlider { Name = "Width", Min = 0.005, Max = 0.10, Default = 0.050, Format = "0.000", OnChanged = v => _sigma = (float)v },
         new SketchSlider { Name = "Step", Min = 0.02, Max = 0.25, Default = 0.10, Format = "0.000", OnChanged = v => _dt = (float)v },
         new SketchSlider { Name = "Speed", Min = 1, Max = 5, Default = 1, Steps = 4, Format = "0", OnChanged = v => _speed = (int)v },
         new SketchSlider { Name = "Exposure", Min = 0.4, Max = 3, Default = 1.2, Format = "0.00", OnChanged = v => _exposure = (float)v },
@@ -102,10 +102,10 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     {
         switch (i)
         {
-            case 0: _r = 13f; _mu = 0.15f; _sigma = 0.017f; _dt = 0.10f; _beta = new(1, 0, 0, 0); _shells = 1; break;         // Orbium glider
-            case 1: _r = 10f; _mu = 0.14f; _sigma = 0.020f; _dt = 0.12f; _beta = new(1, 0, 0, 0); _shells = 1; break;         // lively soup
-            case 2: _r = 13f; _mu = 0.16f; _sigma = 0.014f; _dt = 0.08f; _beta = new(0.5f, 1f, 0.667f, 0); _shells = 3; break; // structured coral
-            case 3: _r = 15f; _mu = 0.18f; _sigma = 0.025f; _dt = 0.10f; _beta = new(1f, 0.25f, 0, 0); _shells = 2; break;    // rings
+            case 0: _r = 13f; _mu = 0.30f; _sigma = 0.050f; _dt = 0.10f; _beta = new(1, 0, 0, 0); _shells = 1; break; // dense churning coral
+            case 1: _r = 12f; _mu = 0.27f; _sigma = 0.048f; _dt = 0.12f; _beta = new(1, 0, 0, 0); _shells = 1; break; // lighter lively soup
+            case 2: _r = 15f; _mu = 0.25f; _sigma = 0.045f; _dt = 0.10f; _beta = new(1, 0, 0, 0); _shells = 1; break; // larger ring structures
+            case 3: _r = 13f; _mu = 0.33f; _sigma = 0.058f; _dt = 0.09f; _beta = new(1, 0, 0, 0); _shells = 1; break; // bright turbulent nova
         }
         RequestReseed();
     }
@@ -134,10 +134,12 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
         public float StampRadius;
         public float StampAmount;
         public Vector2 Stamp;
+#pragma warning disable CS0649 // padding to align Beta (float4) to a 16-byte boundary
+        public float StampPad;
+#pragma warning restore CS0649
         public Vector4 Beta;
         public Vector2 SeedOffset;
-#pragma warning disable CS0649 // padding to keep the constant buffer 16-byte aligned
-        public float StampPad;
+#pragma warning disable CS0649
         public float Pad0;
         public float Pad1;
 #pragma warning restore CS0649
@@ -456,9 +458,9 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
             float StampRadius;
             float StampAmount;
             float2 Stamp;
+            float StampPad;
             float4 Beta;
             float2 SeedOffset;
-            float StampPad;
             float Pad0;
             float Pad1;
         };
@@ -487,14 +489,23 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
         }
         float fbm(float2 p) { float s = 0, a = 0.5; [unroll] for (int k = 0; k < 4; k++) { s += a * vnoise(p); p *= 2.0; a *= 0.5; } return s; }
 
-        // Seed a primordial soup: coherent, low-frequency blobs of field in [0,1].
+        // Seed a soup of rings (Lenia's natural attractor: hollow shells, not solid
+        // blobs -- so the local potential stays inside the growth band and survives).
         float4 SeedPS(FSOut i) : SV_Target
         {
-            float freq = SimRes.x / max(R * 2.0, 4.0);
-            float v = fbm(i.uv * freq + SeedOffset);
-            float patches = smoothstep(0.42, 0.72, fbm(i.uv * 3.0 + SeedOffset * 0.31 + 5.0));
-            float s = smoothstep(0.38, 0.72, v) * patches;
-            return float4(saturate(s), 0, 0, 1);
+            float2 p = i.uv * SimRes;
+            float ringR = R * 1.35;
+            float ringW = R * 0.45;
+            float v = 0.0;
+            [loop] for (int k = 0; k < 14; k++)
+            {
+                float2 c = float2(hash21(float2(k * 1.7 + SeedOffset.x, 3.1)),
+                                  hash21(float2(k * 2.3 + SeedOffset.y, 7.7))) * SimRes;
+                float d = length(p - c);
+                float dr = (d - ringR) / ringW;
+                v += exp(-dr * dr);
+            }
+            return float4(saturate(v), 0, 0, 1);
         }
 
         // ---- Lenia step: convolve with a smooth radial kernel, apply the growth curve ----
