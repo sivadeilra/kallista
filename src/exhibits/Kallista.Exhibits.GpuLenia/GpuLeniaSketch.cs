@@ -24,7 +24,7 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     public string Title => "Kallista · Lenia";
 
     private static readonly string[] SpeciesNames = { "Flux", "Waves", "Rings", "Storm" };
-    private static readonly string[] ColorNames = { "Inferno", "Ice", "Spectrum", "Emerald" };
+    private static readonly string[] ColorNames = { "Inferno", "Ice", "Spectrum", "Circuit", "Emerald" };
 
     private int _colorMode;
     private float _r = 13f;
@@ -580,6 +580,12 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
             if (mode == 2) // Spectrum
             {
                 return hsv2rgb(float3(frac(0.60 + s * 0.7), 0.85, saturate(s * 1.3)));
+            }
+            if (mode == 3) // Circuit -- phosphor traces etched on a dark board
+            {
+                float3 board = float3(0.0, 0.035, 0.022);
+                float3 trace = lerp(board, float3(0.10, 0.85, 0.35), smoothstep(0.12, 0.55, s));
+                return lerp(trace, float3(0.75, 1.0, 0.62), smoothstep(0.55, 1.0, s));
             }
             float3 e = lerp(float3(0.0, 0.02, 0.02), float3(0.05, 0.55, 0.35), smoothstep(0.0, 0.55, s));
             return lerp(e, float3(0.80, 1.0, 0.72), smoothstep(0.55, 1.0, s));
