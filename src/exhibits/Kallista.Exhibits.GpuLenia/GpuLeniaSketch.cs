@@ -25,6 +25,8 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
 
     private static readonly string[] SpeciesNames = { "Flux", "Waves", "Rings", "Storm" };
     private static readonly string[] ColorNames = { "Inferno", "Ice", "Spectrum", "Circuit", "Emerald" };
+    private static readonly string[] PopulationNames = { "Solo", "Duo" };
+    private static readonly string[] RelationNames = { "Rivals", "Hunter", "Symbiotes", "Nested" };
 
     private int _colorMode;
     private float _r = 13f;
@@ -35,6 +37,15 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     private uint _shells = 1;
     private int _speed = 1;
     private float _exposure = 1.2f;
+
+    // Second species (Duo mode). R channel = species A, G channel = species B.
+    private bool _twoSpecies;
+    private int _relation;
+    private float _rB = 13f;
+    private float _muB = 0.25f;
+    private float _sigmaB = 0.028f;
+    private Vector4 _w = new(1, 0, 0, 1); // interaction matrix: wAA, wAB, wBA, wBB
+    private Vector2 _seedOffsetB;
 
     private bool _needReseed = true;
     private Vector2 _seedOffset;
@@ -85,6 +96,8 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     public IReadOnlyList<SketchOption> Options => new[]
     {
         new SketchOption { Name = "Species", Choices = SpeciesNames, DefaultIndex = 0, OnSelected = SetSpecies },
+        new SketchOption { Name = "Population", Choices = PopulationNames, DefaultIndex = 0, OnSelected = SetPopulation },
+        new SketchOption { Name = "Relation", Choices = RelationNames, DefaultIndex = 0, OnSelected = SetRelation },
         new SketchOption { Name = "Color", Choices = ColorNames, DefaultIndex = 0, OnSelected = i => _colorMode = i },
     };
 
@@ -110,9 +123,41 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
         RequestReseed();
     }
 
+    // Solo vs. Duo. In Duo, species B and the interaction matrix come from the Relation preset.
+    private void SetPopulation(int i)
+    {
+        _twoSpecies = i == 1;
+        if (_twoSpecies) ApplyRelation(_relation);
+        else _w = new(1, 0, 0, 1);
+        RequestReseed();
+    }
+
+    private void SetRelation(int i)
+    {
+        _relation = i;
+        if (_twoSpecies) { ApplyRelation(i); RequestReseed(); }
+    }
+
+    // The off-diagonal of W is the whole relationship between the two species.
+    private void ApplyRelation(int i)
+    {
+        switch (i)
+        {
+            // Rivals: mutual inhibition -> immiscible territories, two-phase labyrinth.
+            case 0: _rB = 13f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(1.0f, -0.62f, -0.62f, 1.0f); break;
+            // Hunter: A drawn to B, B harmed by A -> predator/prey waves and spirals.
+            case 1: _rB = 10f; _muB = 0.24f; _sigmaB = 0.030f; _w = new(1.0f, 0.75f, -0.75f, 1.0f); break;
+            // Symbiotes: mutual cross-activation -> composite creatures, differentiated tissue.
+            case 2: _rB = 13f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(0.85f, 0.5f, 0.5f, 0.85f); break;
+            // Nested: gentle coupling + scale separation -> fine filigree threading coarse lobes.
+            case 3: _rB = 8f; _muB = 0.26f; _sigmaB = 0.028f; _w = new(1.0f, 0.32f, 0.32f, 1.0f); break;
+        }
+    }
+
     private void RequestReseed()
     {
         _seedOffset = new Vector2((float)_rng.NextDouble() * 100f, (float)_rng.NextDouble() * 100f);
+        _seedOffsetB = new Vector2((float)_rng.NextDouble() * 100f, (float)_rng.NextDouble() * 100f);
         _needReseed = true;
     }
 
@@ -139,9 +184,17 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
 #pragma warning restore CS0649
         public Vector4 Beta;
         public Vector2 SeedOffset;
+        public float RB;
+        public float MuB;
+        public Vector4 W;
+        public float SigmaB;
+        public uint TwoSpecies;
+        public Vector2 SeedOffsetB;
 #pragma warning disable CS0649
         public float Pad0;
         public float Pad1;
+        public float Pad2;
+        public float Pad3;
 #pragma warning restore CS0649
     }
 
@@ -249,8 +302,8 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
 
         if (_stateTexA.Handle == null)
         {
-            _stateTexA = CreateTarget(SimSize, SimSize, Format.FormatR16Float, out _stateRtvA, out _stateSrvA);
-            _stateTexB = CreateTarget(SimSize, SimSize, Format.FormatR16Float, out _stateRtvB, out _stateSrvB);
+            _stateTexA = CreateTarget(SimSize, SimSize, Format.FormatR16G16Float, out _stateRtvA, out _stateSrvA);
+            _stateTexB = CreateTarget(SimSize, SimSize, Format.FormatR16G16Float, out _stateRtvB, out _stateSrvB);
         }
 
         _screenTex = CreateTarget(ctx.Width, ctx.Height, Format.FormatR16G16B16A16Float, out _screenRtv, out _screenSrv);
@@ -327,6 +380,12 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
             Stamp = _stampActive ? _stampUv : new Vector2(-1, -1),
             Beta = _beta,
             SeedOffset = _seedOffset,
+            RB = _rB,
+            MuB = _muB,
+            SigmaB = _sigmaB,
+            W = _w,
+            TwoSpecies = _twoSpecies ? 1u : 0u,
+            SeedOffsetB = _seedOffsetB,
         };
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_cb.Handle, 0, Map.WriteDiscard, 0, ref mapped));
@@ -461,8 +520,16 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
             float StampPad;
             float4 Beta;
             float2 SeedOffset;
+            float RB;
+            float MuB;
+            float4 W;
+            float SigmaB;
+            uint TwoSpecies;
+            float2 SeedOffsetB;
             float Pad0;
             float Pad1;
+            float Pad2;
+            float Pad3;
         };
 
         Texture2D Tex0 : register(t0);
@@ -491,21 +558,34 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
 
         // Seed a soup of rings (Lenia's natural attractor: hollow shells, not solid
         // blobs -- so the local potential stays inside the growth band and survives).
+        // R channel = species A; G channel = species B (Duo mode only).
         float4 SeedPS(FSOut i) : SV_Target
         {
             float2 p = i.uv * SimRes;
-            float ringR = R * 1.35;
-            float ringW = R * 0.45;
-            float v = 0.0;
-            [loop] for (int k = 0; k < 14; k++)
+            float a = 0.0;
             {
-                float2 c = float2(hash21(float2(k * 1.7 + SeedOffset.x, 3.1)),
-                                  hash21(float2(k * 2.3 + SeedOffset.y, 7.7))) * SimRes;
-                float d = length(p - c);
-                float dr = (d - ringR) / ringW;
-                v += exp(-dr * dr);
+                float ringR = R * 1.35, ringW = R * 0.45;
+                [loop] for (int k = 0; k < 14; k++)
+                {
+                    float2 c = float2(hash21(float2(k * 1.7 + SeedOffset.x, 3.1)),
+                                      hash21(float2(k * 2.3 + SeedOffset.y, 7.7))) * SimRes;
+                    float dr = (length(p - c) - ringR) / ringW;
+                    a += exp(-dr * dr);
+                }
             }
-            return float4(saturate(v), 0, 0, 1);
+            float b = 0.0;
+            if (TwoSpecies != 0)
+            {
+                float ringR = RB * 1.35, ringW = RB * 0.45;
+                [loop] for (int k = 0; k < 14; k++)
+                {
+                    float2 c = float2(hash21(float2(k * 1.9 + SeedOffsetB.x, 5.3)),
+                                      hash21(float2(k * 2.7 + SeedOffsetB.y, 9.1))) * SimRes;
+                    float dr = (length(p - c) - ringR) / ringW;
+                    b += exp(-dr * dr);
+                }
+            }
+            return float4(saturate(a), saturate(b), 0, 1);
         }
 
         // ---- Lenia step: convolve with a smooth radial kernel, apply the growth curve ----
@@ -516,43 +596,88 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
             return exp(KernelAlpha - KernelAlpha / max(x, 1e-6));
         }
 
+        // A soft blob of life injected under the cursor.
+        float applyStamp(float v, float2 uv)
+        {
+            if (Stamp.x < 0.0) return v;
+            float2 q = uv - Stamp;
+            float sr2 = StampRadius * StampRadius;
+            return saturate(v + StampAmount * exp(-dot(q, q) / (2.0 * sr2 * 0.35)));
+        }
+
+        // growth curve: a bell in density space, centred on mu, width sigma, range [-1,1].
+        float growth(float u, float mu, float sigma)
+        {
+            return 2.0 * exp(-(u - mu) * (u - mu) / (2.0 * sigma * sigma)) - 1.0;
+        }
+
         float4 LeniaPS(FSOut i) : SV_Target
         {
             float2 texel = 1.0 / SimRes;
-            float betaArr[4] = { Beta.x, Beta.y, Beta.z, Beta.w };
-            int sc = (int)ShellCount;
+            float2 cur = Tex0.SampleLevel(Samp, i.uv, 0).rg;
 
-            float sum = 0.0, wsum = 0.0;
+            if (TwoSpecies == 0)
+            {
+                float betaArr[4] = { Beta.x, Beta.y, Beta.z, Beta.w };
+                int sc = (int)ShellCount;
+                float sum = 0.0, wsum = 0.0;
+                [loop] for (int dy = -18; dy <= 18; dy++)
+                {
+                    [loop] for (int dx = -18; dx <= 18; dx++)
+                    {
+                        float2 d = float2(dx, dy);
+                        float rr = length(d) / R;
+                        if (rr > 1.0 || (dx == 0 && dy == 0)) continue;
+                        float shell = rr * sc;
+                        int si = min((int)shell, sc - 1);
+                        float br = frac(shell);
+                        float k = betaArr[si] * kernelCore(br);
+                        sum += k * Tex0.SampleLevel(Samp, i.uv + d * texel, 0).r;
+                        wsum += k;
+                    }
+                }
+                float U = wsum > 1e-6 ? sum / wsum : 0.0;
+                float ns = saturate(cur.r + Dt * growth(U, Mu, Sigma));
+                ns = applyStamp(ns, i.uv);
+                return float4(ns, 0, 0, 1);
+            }
+
+            // ---- Two species. Each destination reads BOTH fields through its own kernel;
+            // the interaction matrix W mixes them into each species' potential. ----
+            float sumAA = 0, sumAB = 0, wA = 0;   // kernel A sensing field A / field B
+            float sumBA = 0, sumBB = 0, wB = 0;   // kernel B sensing field A / field B
             [loop] for (int dy = -18; dy <= 18; dy++)
             {
                 [loop] for (int dx = -18; dx <= 18; dx++)
                 {
+                    if (dx == 0 && dy == 0) continue;
                     float2 d = float2(dx, dy);
-                    float rr = length(d) / R;
-                    if (rr > 1.0 || (dx == 0 && dy == 0)) continue;
-                    float shell = rr * sc;
-                    int si = min((int)shell, sc - 1);
-                    float br = frac(shell);
-                    float k = betaArr[si] * kernelCore(br);
-                    float val = Tex0.SampleLevel(Samp, i.uv + d * texel, 0).r;
-                    sum += k * val;
-                    wsum += k;
+                    float len = length(d);
+                    float2 fld = Tex0.SampleLevel(Samp, i.uv + d * texel, 0).rg;
+                    float rrA = len / R;
+                    if (rrA <= 1.0)
+                    {
+                        float kA = kernelCore(rrA);
+                        sumAA += kA * fld.r; sumAB += kA * fld.g; wA += kA;
+                    }
+                    float rrB = len / RB;
+                    if (rrB <= 1.0)
+                    {
+                        float kB = kernelCore(rrB);
+                        sumBA += kB * fld.r; sumBB += kB * fld.g; wB += kB;
+                    }
                 }
             }
-
-            float U = wsum > 1e-6 ? sum / wsum : 0.0;
-            float g = 2.0 * exp(-(U - Mu) * (U - Mu) / (2.0 * Sigma * Sigma)) - 1.0;
-            float cur = Tex0.SampleLevel(Samp, i.uv, 0).r;
-            float ns = saturate(cur + Dt * g);
-
-            if (Stamp.x >= 0.0)
-            {
-                float2 q = (i.uv - Stamp);
-                float dist2 = dot(q, q);
-                float sr2 = StampRadius * StampRadius;
-                ns = saturate(ns + StampAmount * exp(-dist2 / (2.0 * sr2 * 0.35)));
-            }
-            return float4(ns, 0, 0, 1);
+            float meanAA = wA > 1e-6 ? sumAA / wA : 0.0;
+            float meanAB = wA > 1e-6 ? sumAB / wA : 0.0;
+            float meanBA = wB > 1e-6 ? sumBA / wB : 0.0;
+            float meanBB = wB > 1e-6 ? sumBB / wB : 0.0;
+            float UA = W.x * meanAA + W.y * meanAB;
+            float UB = W.z * meanBA + W.w * meanBB;
+            float nA = saturate(cur.r + Dt * growth(UA, Mu, Sigma));
+            float nB = saturate(cur.g + Dt * growth(UB, MuB, SigmaB));
+            nA = applyStamp(nA, i.uv);
+            return float4(nA, nB, 0, 1);
         }
 
         // World is a square field; letterbox it into a centred square of the window.
@@ -595,8 +720,22 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
         {
             float2 w = (i.uv - 0.5) * aspectScale() + 0.5;
             bool inb = !(w.x < 0.0 || w.x > 1.0 || w.y < 0.0 || w.y > 1.0);
-            float s = inb ? Tex0.SampleLevel(Samp, w, 0).r : 0.0;
-            float3 col = palette(ColorMode, s) * (0.12 + 2.1 * s * s);
+            float2 s = inb ? Tex0.SampleLevel(Samp, w, 0).rg : float2(0, 0);
+            float3 col;
+            if (TwoSpecies == 0)
+            {
+                col = palette(ColorMode, s.r) * (0.12 + 2.1 * s.r * s.r);
+            }
+            else
+            {
+                // Species A glows red, species B glows blue; overlap runs to white-hot.
+                float a = s.r, b = s.g;
+                float3 red = float3(1.0, 0.22, 0.30);
+                float3 blue = float3(0.24, 0.48, 1.0);
+                col = red * (2.3 * a * a) + blue * (2.3 * b * b);
+                float ov = a * b;
+                col += (3.0 * ov * ov).xxx;
+            }
             return float4(col, 1.0);
         }
 
