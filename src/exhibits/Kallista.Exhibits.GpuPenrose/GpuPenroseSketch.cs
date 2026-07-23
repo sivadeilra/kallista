@@ -22,6 +22,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private const int MaxParticles = 1_000_000;
     private const int ThreadGroupSize = 256;
     private const int DeflationDepth = 5;
+    private const int WorldSize = 2048;   // square world (trail + mask) texture
 
     private static readonly string[] ColorModeNames = { "Amber", "Ice", "Spectrum", "Viridian" };
     private static readonly string[] BorderNames = { "Off", "Gray", "Contrast" };
@@ -691,9 +692,9 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         DisposeTarget(ref _bloomTexA, ref _bloomRtvA, ref _bloomSrvA);
         DisposeTarget(ref _bloomTexB, ref _bloomRtvB, ref _bloomSrvB);
 
-        _trailTexA = CreateTarget(ctx.Width, ctx.Height, Format.FormatR16Float, out _trailRtvA, out _trailSrvA);
-        _trailTexB = CreateTarget(ctx.Width, ctx.Height, Format.FormatR16Float, out _trailRtvB, out _trailSrvB);
-        _maskTex = CreateTarget(ctx.Width, ctx.Height, Format.FormatR16Float, out _maskRtv, out _maskSrv);
+        _trailTexA = CreateTarget(WorldSize, WorldSize, Format.FormatR16Float, out _trailRtvA, out _trailSrvA);
+        _trailTexB = CreateTarget(WorldSize, WorldSize, Format.FormatR16Float, out _trailRtvB, out _trailSrvB);
+        _maskTex = CreateTarget(WorldSize, WorldSize, Format.FormatR16Float, out _maskRtv, out _maskSrv);
         _screenTex = CreateTarget(ctx.Width, ctx.Height, Format.FormatR16G16B16A16Float, out _screenRtv, out _screenSrv);
         _texWidth = ctx.Width; _texHeight = ctx.Height;
         _bloomWidth = Math.Max(1, (ctx.Width + 1) / 2);
@@ -740,10 +741,11 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         MoveParticles();
         RenderMask();
 
-        SetViewport(_texWidth, _texHeight);
+        SetViewport(WorldSize, WorldSize);
         FadeTrail(trailWriteRtv, trailRead);
         Deposit(trailWriteRtv);
 
+        SetViewport(_texWidth, _texHeight);
         Colorize(trailWriteSrv);
         Bloom();
         SetViewport(_texWidth, _texHeight);
@@ -812,7 +814,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
 
     private void RenderMask()
     {
-        SetViewport(_texWidth, _texHeight);
+        SetViewport(WorldSize, WorldSize);
         float* black = stackalloc float[4] { 0, 0, 0, 0 };
         _context.ClearRenderTargetView(_maskRtv, black);
 
@@ -1098,8 +1100,10 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         }
         float4 SplatPS(SplatOut i) : SV_Target { return float4(i.amt, 0, 0, 1); }
 
-        float2 screenToWorld(float2 s) { return (s - 0.5) / CamZoom + CamCenter; }
-        float2 worldToScreen(float2 w) { return (w - CamCenter) * CamZoom + 0.5; }
+        // World is square; letterbox it into a centred square of the window.
+        float2 aspectScale() { return Res.x >= Res.y ? float2(Res.x / Res.y, 1.0) : float2(1.0, Res.y / Res.x); }
+        float2 screenToWorld(float2 s) { return (s - 0.5) * aspectScale() / CamZoom + CamCenter; }
+        float2 worldToScreen(float2 w) { return (w - CamCenter) * CamZoom / aspectScale() + 0.5; }
 
         float3 hsv2rgb(float3 c)
         {
