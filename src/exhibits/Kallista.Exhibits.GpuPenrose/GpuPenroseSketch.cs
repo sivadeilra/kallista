@@ -393,31 +393,76 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         return c;
     }
 
+    private int PresentNeighbors(int t)
+    {
+        int c = 0;
+        foreach (int n in _adjacency[t]) if (_tileTarget[n] > 0.5f) c++;
+        return c;
+    }
+
+    // Would the present set stay a single connected region if 'remove' left it?
+    private bool StaysConnectedWithout(int remove)
+    {
+        int total = 0, start = -1;
+        for (int t = 0; t < _tileCount; t++)
+            if (_tileTarget[t] > 0.5f && t != remove) { total++; if (start < 0) start = t; }
+        if (start < 0) return true;
+
+        var visited = new HashSet<int>();
+        var q = new Queue<int>();
+        q.Enqueue(start); visited.Add(start);
+        while (q.Count > 0)
+        {
+            int u = q.Dequeue();
+            foreach (int n in _adjacency[u])
+                if (_tileTarget[n] > 0.5f && n != remove && visited.Add(n))
+                    q.Enqueue(n);
+        }
+        return visited.Count == total;
+    }
+
+    // Grow by filling concavities, shrink by shaving protrusions, never disconnect:
+    // the board stays one compact, morphing container instead of scattered islands.
     private void DoLifecycleEvent()
     {
         int present = PresentCount();
         bool add;
         if (present >= _maxTiles) add = false;
-        else if (present <= 4) add = true;
-        else add = _rng.NextDouble() < 0.68;
+        else if (present < Math.Max(6, (int)(_maxTiles * 0.6))) add = true;
+        else add = _rng.NextDouble() < 0.5;
 
         if (add)
         {
-            // candidates: absent tiles adjacent to a present tile
-            var cand = new List<int>();
+            // Frontier: absent tiles touching the blob. Prefer the most-enclosed one
+            // (max present neighbours) so we fill dents rather than sprout spikes.
+            int best = -1, bestScore = -1;
+            var ties = new List<int>();
             for (int t = 0; t < _tileCount; t++)
             {
                 if (_tileTarget[t] > 0.5f) continue;
-                foreach (int n in _adjacency[t])
-                    if (_tileTarget[n] > 0.5f) { cand.Add(t); break; }
+                int pn = PresentNeighbors(t);
+                if (pn == 0) continue;
+                if (pn > bestScore) { bestScore = pn; ties.Clear(); ties.Add(t); }
+                else if (pn == bestScore) ties.Add(t);
             }
-            if (cand.Count > 0) _tileTarget[cand[_rng.Next(cand.Count)]] = 1f;
+            if (ties.Count > 0) { best = ties[_rng.Next(ties.Count)]; _tileTarget[best] = 1f; }
         }
         else
         {
-            var present2 = new List<int>();
-            for (int t = 0; t < _tileCount; t++) if (_tileTarget[t] > 0.5f) present2.Add(t);
-            if (present2.Count > 5) _tileTarget[present2[_rng.Next(present2.Count)]] = 0f;
+            if (present <= 6) return;
+            // Boundary tiles (some absent neighbour, or on the patch edge), tried from
+            // fewest present neighbours up; take the first whose removal keeps it connected.
+            var boundary = new List<int>();
+            for (int t = 0; t < _tileCount; t++)
+            {
+                if (_tileTarget[t] < 0.5f) continue;
+                bool onBoundary = _adjacency[t].Length < 4;
+                if (!onBoundary)
+                    foreach (int n in _adjacency[t]) if (_tileTarget[n] < 0.5f) { onBoundary = true; break; }
+                if (onBoundary) boundary.Add(t);
+            }
+            foreach (int t in boundary.OrderBy(_ => _rng.Next()).ThenBy(PresentNeighbors))
+                if (StaysConnectedWithout(t)) { _tileTarget[t] = 0f; break; }
         }
     }
 
