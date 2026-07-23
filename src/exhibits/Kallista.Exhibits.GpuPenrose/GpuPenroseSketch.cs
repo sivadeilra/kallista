@@ -39,6 +39,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private float _exposure = 1.1f;
     private int _maxTiles = 120;
     private float _flowPull = 0.6f;
+    private float _tileFill = 0.2f;
 
     private readonly Random _rng = new();
 
@@ -137,6 +138,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         new SketchSlider { Name = "Deposit", Min = 0.1, Max = 3, Default = 1.0, Format = "0.00", OnChanged = v => _deposit = (float)v },
         new SketchSlider { Name = "Exposure", Min = 0.2, Max = 3, Default = 1.1, Format = "0.00", OnChanged = v => _exposure = (float)v },
         new SketchSlider { Name = "Flow pull", Min = 0, Max = 1, Default = 0.6, Format = "0.00", OnChanged = v => _flowPull = (float)v },
+        new SketchSlider { Name = "Fill", Min = 0, Max = 0.6, Default = 0.2, Format = "0.00", OnChanged = v => _tileFill = (float)v },
     };
 
     private struct SimParams
@@ -161,8 +163,9 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         public Vector2 CamCenter;
         public float CamZoom;
         public uint BorderMode;
+        public float TileFill;
 #pragma warning disable CS0649 // padding to keep the constant buffer 16-byte aligned
-        public Vector2 Pad;
+        public float Pad;
 #pragma warning restore CS0649
     }
 
@@ -865,6 +868,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
             CamCenter = camCenter,
             CamZoom = camZoom,
             BorderMode = (uint)_borderMode,
+            TileFill = _tileFill,
         };
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_cb.Handle, 0, Map.WriteDiscard, 0, ref mapped));
@@ -945,12 +949,19 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
 
     private void Colorize(ID3D11ShaderResourceView* trailSource)
     {
+        ID3D11RenderTargetView* rtv = _screenRtv.Handle;
+        _context.OMSetRenderTargets(1, &rtv, (ID3D11DepthStencilView*)null);
         _context.OMSetBlendState((ID3D11BlendState*)null, (float*)null, 0xffffffff);
         _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3DPrimitiveTopologyTrianglelist);
         _context.VSSetShader(_fullscreenVs, (ID3D11ClassInstance**)null, 0);
+        _context.PSSetShader(_colorizePs, (ID3D11ClassInstance**)null, 0);
         ID3D11SamplerState* samp = _sampler.Handle;
         _context.PSSetSamplers(0, 1, &samp);
-        FullscreenPass(_colorizePs, _screenRtv.Handle, trailSource);
+        var srvs = stackalloc ID3D11ShaderResourceView*[2] { trailSource, _maskSrv.Handle };
+        _context.PSSetShaderResources(0, 2, srvs);
+        _context.Draw(3, 0);
+        var nullSrvs = stackalloc ID3D11ShaderResourceView*[2] { null, null };
+        _context.PSSetShaderResources(0, 2, nullSrvs);
     }
 
     private void Bloom()
@@ -1054,7 +1065,8 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
             float2 CamCenter;
             float CamZoom;
             uint BorderMode;
-            float2 Pad;
+            float TileFill;
+            float Pad;
         };
 
         struct Particle { float2 pos; float age; float maxAge; float seed; float _p; };
@@ -1207,10 +1219,13 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         float4 ColorizePS(FSOut i) : SV_Target
         {
             float2 w = screenToWorld(i.uv);
-            float raw = (w.x < 0.0 || w.x > 1.0 || w.y < 0.0 || w.y > 1.0) ? 0.0 : Tex0.SampleLevel(Samp, w, 0).r;
+            bool inb = !(w.x < 0.0 || w.x > 1.0 || w.y < 0.0 || w.y > 1.0);
+            float raw = inb ? Tex0.SampleLevel(Samp, w, 0).r : 0.0;
+            float pmask = inb ? Tex1.SampleLevel(Samp, w, 0).r : 0.0;
             float t = saturate(raw * TrailGain);
-            float3 col = palette(ColorMode, t);
-            return float4(col * (0.3 + 1.9 * t), 1.0);
+            float3 col = palette(ColorMode, t) * (0.3 + 1.9 * t);
+            col += float3(0.62, 0.62, 0.68) * (TileFill * pmask);   // faint fill marks live tiles
+            return float4(col, 1.0);
         }
 
         // ---- Borders: rhombus outlines, brightness follows tile P ----
