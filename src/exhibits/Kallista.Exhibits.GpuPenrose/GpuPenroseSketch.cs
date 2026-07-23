@@ -24,9 +24,12 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private const int DeflationDepth = 5;
     private const int WorldSize = 2048;   // square world (trail + mask) texture
     private const int ReduceSize = 256;   // downsampled trail for per-tile brightness
+    private const int GhostAddCount = 4;  // 'about to be born' candidates previewed at once
+    private const float GhostRefreshInterval = 0.12f;  // candidates re-audition faster than commits
 
     private static readonly string[] ColorModeNames = { "Amber", "Ice", "Spectrum", "Viridian" };
     private static readonly string[] BorderNames = { "Off", "Gray", "Contrast" };
+    private static readonly string[] OnOffNames = { "On", "Off" };
 
     public string Title => "Kallista · Penrose";
 
@@ -54,7 +57,11 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private float[] _tileCdf = Array.Empty<float>();
     private float _cdfTotal;
     private float _nextEventTime;
+    private float _nextGhostRefresh;
     private bool _seeded;
+    private bool _showGhosts = true;
+    private float[] _tileGhostTarget = Array.Empty<float>();
+    private float[] _tileGhostDisplay = Array.Empty<float>();
 
     private ComPtr<ID3D11Device> _device;
     private ComPtr<ID3D11DeviceContext> _context;
@@ -64,11 +71,13 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private ComPtr<ID3D11VertexShader> _maskVs;
     private ComPtr<ID3D11VertexShader> _splatVs;
     private ComPtr<ID3D11VertexShader> _borderVs;
+    private ComPtr<ID3D11VertexShader> _ghostVs;
     private ComPtr<ID3D11PixelShader> _maskPs;
     private ComPtr<ID3D11PixelShader> _fadePs;
     private ComPtr<ID3D11PixelShader> _splatPs;
     private ComPtr<ID3D11PixelShader> _colorizePs;
     private ComPtr<ID3D11PixelShader> _borderPs;
+    private ComPtr<ID3D11PixelShader> _ghostPs;
     private ComPtr<ID3D11PixelShader> _brightPs;
     private ComPtr<ID3D11PixelShader> _blurHPs;
     private ComPtr<ID3D11PixelShader> _blurVPs;
@@ -85,6 +94,8 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private ComPtr<ID3D11ShaderResourceView> _tilePSrv;
     private ComPtr<ID3D11Buffer> _tileCdfBuffer;
     private ComPtr<ID3D11ShaderResourceView> _tileCdfSrv;
+    private ComPtr<ID3D11Buffer> _tileGhostBuffer;
+    private ComPtr<ID3D11ShaderResourceView> _tileGhostSrv;
 
     private ComPtr<ID3D11BlendState> _additiveBlend;
     private ComPtr<ID3D11BlendState> _alphaBlend;
@@ -127,6 +138,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     {
         new SketchOption { Name = "Color", Choices = ColorModeNames, DefaultIndex = 3, OnSelected = i => _colorMode = i },
         new SketchOption { Name = "Borders", Choices = BorderNames, DefaultIndex = 1, OnSelected = i => _borderMode = i },
+        new SketchOption { Name = "Candidates", Choices = OnOffNames, DefaultIndex = 0, OnSelected = i => _showGhosts = i == 0 },
     };
 
     public IReadOnlyList<SketchSlider> Sliders => new[]
@@ -238,6 +250,8 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         _tileP = new float[_tileCount];
         _tileTarget = new float[_tileCount];
         _tileCdf = new float[_tileCount];
+        _tileGhostTarget = new float[_tileCount];
+        _tileGhostDisplay = new float[_tileCount];
     }
 
     private static Vector2 FromPolar(double ang) => new((float)Math.Cos(ang), (float)Math.Sin(ang));
@@ -436,8 +450,59 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         return visited.Count == total;
     }
 
+    // ---- Shared scoring: flow-brightness blended with neighbour compactness ----
+    private float MaxPresentBrightness()
+    {
+        float maxB = 1e-6f;
+        for (int t = 0; t < _tileCount; t++)
+            if (_tileTarget[t] > 0.5f) maxB = MathF.Max(maxB, TileBrightness(t));
+        return maxB;
+    }
+
+    private float ScoreTile(float normB, int presentNeighbors)
+        => _flowPull * normB + (1f - _flowPull) * (presentNeighbors / 4f);
+
+    // Absent frontier tiles that could be born next, brightest/most-enclosed first.
+    private List<(int t, float score)> RankedAddCandidates(int k)
+    {
+        float maxB = MaxPresentBrightness();
+        var list = new List<(int t, float score)>();
+        for (int t = 0; t < _tileCount; t++)
+        {
+            if (_tileTarget[t] > 0.5f) continue;
+            int pn = PresentNeighbors(t);
+            if (pn == 0) continue;
+            float nb = 0f;
+            foreach (int n in _adjacency[t]) if (_tileTarget[n] > 0.5f) nb = MathF.Max(nb, TileBrightness(n));
+            list.Add((t, ScoreTile(nb / maxB, pn)));
+        }
+        list.Sort((a, b) => b.score.CompareTo(a.score));
+        if (list.Count > k) list.RemoveRange(k, list.Count - k);
+        return list;
+    }
+
+    // The present boundary tile most eligible to be shed (dim, spiky, keeps the blob whole).
+    private int BestRemoveCandidate()
+    {
+        if (PresentCount() <= 6) return -1;
+        float maxB = MaxPresentBrightness();
+        var cand = new List<(int t, float score)>();
+        for (int t = 0; t < _tileCount; t++)
+        {
+            if (_tileTarget[t] < 0.5f) continue;
+            bool onBoundary = _adjacency[t].Length < 4;
+            if (!onBoundary)
+                foreach (int n in _adjacency[t]) if (_tileTarget[n] < 0.5f) { onBoundary = true; break; }
+            if (!onBoundary) continue;
+            cand.Add((t, ScoreTile(TileBrightness(t) / maxB, PresentNeighbors(t))));
+        }
+        foreach (var c in cand.OrderBy(c => c.score))
+            if (StaysConnectedWithout(c.t)) return c.t;
+        return -1;
+    }
+
     // Grow toward the flow's bright crests, shed its dim troughs -- while staying a
-    // single compact connected container. FlowPull blends flow vs pure geometry.
+    // single compact connected container. Commits the leading ghost candidate.
     private void DoLifecycleEvent()
     {
         int present = PresentCount();
@@ -446,46 +511,55 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         else if (present < Math.Max(6, (int)(_maxTiles * 0.6))) add = true;
         else add = _rng.NextDouble() < 0.5;
 
-        float maxB = 1e-6f;
-        for (int t = 0; t < _tileCount; t++)
-            if (_tileTarget[t] > 0.5f) maxB = MathF.Max(maxB, TileBrightness(t));
-
-        float Score(float normB, int presentNeighbors)
-            => _flowPull * normB + (1f - _flowPull) * (presentNeighbors / 4f) + (float)_rng.NextDouble() * 0.02f;
-
         if (add)
         {
-            // Frontier absent tiles: reach out from the brightest, most-enclosed edges.
-            int best = -1;
-            float bestScore = -1f;
-            for (int t = 0; t < _tileCount; t++)
-            {
-                if (_tileTarget[t] > 0.5f) continue;
-                int pn = PresentNeighbors(t);
-                if (pn == 0) continue;
-                float nb = 0f;
-                foreach (int n in _adjacency[t]) if (_tileTarget[n] > 0.5f) nb = MathF.Max(nb, TileBrightness(n));
-                float score = Score(nb / maxB, pn);
-                if (score > bestScore) { bestScore = score; best = t; }
-            }
-            if (best >= 0) _tileTarget[best] = 1f;
+            var cands = RankedAddCandidates(1);
+            if (cands.Count > 0) { _tileTarget[cands[0].t] = 1f; _tileGhostTarget[cands[0].t] = 0f; }
         }
         else
         {
-            if (present <= 6) return;
-            // Boundary tiles ranked dim-and-spiky first; take the first that stays connected.
-            var cand = new List<(int t, float score)>();
-            for (int t = 0; t < _tileCount; t++)
+            int rem = BestRemoveCandidate();
+            if (rem >= 0) _tileTarget[rem] = 0f;
+        }
+    }
+
+    // Re-audition the ghost candidates: tiles that *might* be born (+) or shed (-) next.
+    // Runs far more often than a commit, so as the flow shifts these silhouettes drift.
+    private void RefreshGhostCandidates()
+    {
+        Array.Clear(_tileGhostTarget, 0, _tileGhostTarget.Length);
+        int present = PresentCount();
+
+        if (present < _maxTiles)
+        {
+            var adds = RankedAddCandidates(GhostAddCount);
+            if (adds.Count > 0)
             {
-                if (_tileTarget[t] < 0.5f) continue;
-                bool onBoundary = _adjacency[t].Length < 4;
-                if (!onBoundary)
-                    foreach (int n in _adjacency[t]) if (_tileTarget[n] < 0.5f) { onBoundary = true; break; }
-                if (!onBoundary) continue;
-                cand.Add((t, Score(TileBrightness(t) / maxB, PresentNeighbors(t))));
+                float top = adds[0].score;
+                float bottom = adds[^1].score;
+                float range = MathF.Max(1e-4f, top - bottom);
+                foreach (var (tt, score) in adds)
+                    _tileGhostTarget[tt] = 0.4f + 0.6f * ((score - bottom) / range);  // leader brightest
             }
-            foreach (var c in cand.OrderBy(c => c.score))
-                if (StaysConnectedWithout(c.t)) { _tileTarget[c.t] = 0f; break; }
+        }
+
+        if (present > Math.Max(6, (int)(_maxTiles * 0.6)))
+        {
+            int rem = BestRemoveCandidate();
+            if (rem >= 0) _tileGhostTarget[rem] = -1f;   // negative flags 'may be shed'
+        }
+    }
+
+    // Ease the visible ghosts toward the freshly-auditioned set so shifts read as motion.
+    private void UpdateGhosts(float dt)
+    {
+        float rate = dt / 0.22f;
+        for (int t = 0; t < _tileCount; t++)
+        {
+            float target = _showGhosts ? _tileGhostTarget[t] : 0f;
+            _tileGhostDisplay[t] = target > _tileGhostDisplay[t]
+                ? MathF.Min(target, _tileGhostDisplay[t] + rate)
+                : MathF.Max(target, _tileGhostDisplay[t] - rate);
         }
     }
 
@@ -518,11 +592,13 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         byte[] maskVs = ctx.Compile(ShaderSource, "MaskVS", "vs_5_0");
         byte[] splatVs = ctx.Compile(ShaderSource, "SplatVS", "vs_5_0");
         byte[] borderVs = ctx.Compile(ShaderSource, "BorderVS", "vs_5_0");
+        byte[] ghostVs = ctx.Compile(ShaderSource, "GhostVS", "vs_5_0");
         byte[] maskPs = ctx.Compile(ShaderSource, "MaskPS", "ps_5_0");
         byte[] fadePs = ctx.Compile(ShaderSource, "FadePS", "ps_5_0");
         byte[] splatPs = ctx.Compile(ShaderSource, "SplatPS", "ps_5_0");
         byte[] colorizePs = ctx.Compile(ShaderSource, "ColorizePS", "ps_5_0");
         byte[] borderPs = ctx.Compile(ShaderSource, "BorderPS", "ps_5_0");
+        byte[] ghostPs = ctx.Compile(ShaderSource, "GhostPS", "ps_5_0");
         byte[] brightPs = ctx.Compile(ShaderSource, "BrightPS", "ps_5_0");
         byte[] blurHPs = ctx.Compile(ShaderSource, "BlurHPS", "ps_5_0");
         byte[] blurVPs = ctx.Compile(ShaderSource, "BlurVPS", "ps_5_0");
@@ -534,11 +610,13 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         fixed (byte* p = maskVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)maskVs.Length, (ID3D11ClassLinkage*)null, _maskVs.GetAddressOf()));
         fixed (byte* p = splatVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)splatVs.Length, (ID3D11ClassLinkage*)null, _splatVs.GetAddressOf()));
         fixed (byte* p = borderVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)borderVs.Length, (ID3D11ClassLinkage*)null, _borderVs.GetAddressOf()));
+        fixed (byte* p = ghostVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)ghostVs.Length, (ID3D11ClassLinkage*)null, _ghostVs.GetAddressOf()));
         fixed (byte* p = maskPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)maskPs.Length, (ID3D11ClassLinkage*)null, _maskPs.GetAddressOf()));
         fixed (byte* p = fadePs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)fadePs.Length, (ID3D11ClassLinkage*)null, _fadePs.GetAddressOf()));
         fixed (byte* p = splatPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)splatPs.Length, (ID3D11ClassLinkage*)null, _splatPs.GetAddressOf()));
         fixed (byte* p = colorizePs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)colorizePs.Length, (ID3D11ClassLinkage*)null, _colorizePs.GetAddressOf()));
         fixed (byte* p = borderPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)borderPs.Length, (ID3D11ClassLinkage*)null, _borderPs.GetAddressOf()));
+        fixed (byte* p = ghostPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)ghostPs.Length, (ID3D11ClassLinkage*)null, _ghostPs.GetAddressOf()));
         fixed (byte* p = brightPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)brightPs.Length, (ID3D11ClassLinkage*)null, _brightPs.GetAddressOf()));
         fixed (byte* p = blurHPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurHPs.Length, (ID3D11ClassLinkage*)null, _blurHPs.GetAddressOf()));
         fixed (byte* p = blurVPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurVPs.Length, (ID3D11ClassLinkage*)null, _blurVPs.GetAddressOf()));
@@ -601,6 +679,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
 
         _tilePBuffer = CreateDynamicFloatBuffer(_tileCount, out _tilePSrv);
         _tileCdfBuffer = CreateDynamicFloatBuffer(_tileCount, out _tileCdfSrv);
+        _tileGhostBuffer = CreateDynamicFloatBuffer(_tileCount, out _tileGhostSrv);
     }
 
     private ComPtr<ID3D11Buffer> CreateDynamicFloatBuffer(int count, out ComPtr<ID3D11ShaderResourceView> srv)
@@ -804,14 +883,18 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
 
         float t = (float)frame.TotalSeconds;
         float dt = (float)Math.Clamp(frame.DeltaSeconds, 0, 1.0 / 20);
-        if (_seeded && t >= _nextEventTime)
+        if (_seeded && t >= _nextGhostRefresh)
         {
             ID3D11ShaderResourceView* lastTrail = _readIsA ? _trailSrvA.Handle : _trailSrvB.Handle;
             ReadTrailBrightness(lastTrail);
+            RefreshGhostCandidates();
+            _nextGhostRefresh = t + GhostRefreshInterval;
         }
         UpdateLifecycle(t, dt);
+        UpdateGhosts(dt);
         UploadFloatBuffer(_tilePBuffer, _tileP);
         UploadFloatBuffer(_tileCdfBuffer, _tileCdf);
+        UploadFloatBuffer(_tileGhostBuffer, _tileGhostDisplay);
         UpdateConstants(ctx, t, dt);
 
         ID3D11Buffer* cb = _cb.Handle;
@@ -835,6 +918,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         Bloom();
         SetViewport(_texWidth, _texHeight);
         Composite(ctx);
+        DrawGhosts(ctx);
         if (_borderMode != 0)
             DrawBorders(ctx);
 
@@ -1004,6 +1088,23 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         _context.PSSetShaderResources(0, 2, nullSrvs);
     }
 
+    // Translucent silhouettes of the tiles that may be born (+) or shed (-) next event.
+    private void DrawGhosts(GpuContext ctx)
+    {
+        ID3D11RenderTargetView* backbuffer = ctx.BackbufferRtv.Handle;
+        _context.OMSetRenderTargets(1, &backbuffer, (ID3D11DepthStencilView*)null);
+        _context.OMSetBlendState(_alphaBlend, (float*)null, 0xffffffff);
+        _context.IASetInputLayout((ID3D11InputLayout*)null);
+        _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3DPrimitiveTopologyTrianglelist);
+        _context.VSSetShader(_ghostVs, (ID3D11ClassInstance**)null, 0);
+        _context.PSSetShader(_ghostPs, (ID3D11ClassInstance**)null, 0);
+        var srvs = stackalloc ID3D11ShaderResourceView*[2] { _tileVertsSrv.Handle, _tileGhostSrv.Handle };
+        _context.VSSetShaderResources(0, 2, srvs);
+        _context.Draw((uint)(_tileCount * 6), 0);
+        var nullSrvs = stackalloc ID3D11ShaderResourceView*[2] { null, null };
+        _context.VSSetShaderResources(0, 2, nullSrvs);
+    }
+
     private void DrawBorders(GpuContext ctx)
     {
         ID3D11RenderTargetView* backbuffer = ctx.BackbufferRtv.Handle;
@@ -1032,14 +1133,15 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         _reducePs.Dispose();
         _stagingTex.Dispose();
         DisposeTarget(ref _reduceTex, ref _reduceRtv, ref _reduceSrv);
+        _tileGhostSrv.Dispose(); _tileGhostBuffer.Dispose();
         _tileCdfSrv.Dispose(); _tileCdfBuffer.Dispose();
         _tilePSrv.Dispose(); _tilePBuffer.Dispose();
         _tileVertsSrv.Dispose(); _tileVertsBuffer.Dispose();
         _cb.Dispose();
         _particleSrv.Dispose(); _particleUav.Dispose(); _particleBuffer.Dispose();
         _tonemapPs.Dispose(); _blurVPs.Dispose(); _blurHPs.Dispose(); _brightPs.Dispose();
-        _borderPs.Dispose(); _colorizePs.Dispose(); _splatPs.Dispose(); _fadePs.Dispose(); _maskPs.Dispose();
-        _borderVs.Dispose(); _splatVs.Dispose(); _maskVs.Dispose(); _fullscreenVs.Dispose(); _moveCs.Dispose();
+        _ghostPs.Dispose(); _borderPs.Dispose(); _colorizePs.Dispose(); _splatPs.Dispose(); _fadePs.Dispose(); _maskPs.Dispose();
+        _ghostVs.Dispose(); _borderVs.Dispose(); _splatVs.Dispose(); _maskVs.Dispose(); _fullscreenVs.Dispose(); _moveCs.Dispose();
     }
 
     private const string ShaderSource = """
@@ -1079,6 +1181,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         Texture2D Tex0 : register(t0);
         Texture2D MaskTex : register(t1);
         Texture2D Tex1 : register(t1);
+        StructuredBuffer<float> TileGhost : register(t1);
         SamplerState Samp : register(s0);
 
         float hashU(uint n)
@@ -1246,6 +1349,35 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         {
             float3 col = (BorderMode == 2) ? float3(0.2, 0.95, 0.85) : float3(0.6, 0.6, 0.66);
             float a = 0.55 * smoothstep(0.05, 0.5, i.p);
+            return float4(col, a);
+        }
+
+        // ---- Ghost candidates: silhouettes of tiles that may be born (+) or shed (-) ----
+        struct GhostOut { float4 pos : SV_Position; float w : COLOR0; float2 seed : COLOR1; };
+        GhostOut GhostVS(uint vid : SV_VertexID)
+        {
+            uint tile = vid / 6u;
+            uint corner = TRIIDX[vid % 6u];
+            float2 v = TileVerts[tile * 4u + corner];
+            float2 cen = (TileVerts[tile * 4u] + TileVerts[tile * 4u + 1u] + TileVerts[tile * 4u + 2u] + TileVerts[tile * 4u + 3u]) * 0.25;
+            float2 world = lerp(cen, v, 0.80);
+            float2 s = worldToScreen(world);
+            GhostOut o;
+            o.pos = float4(s.x * 2.0 - 1.0, 1.0 - s.y * 2.0, 0, 1);
+            o.w = TileGhost[tile];
+            o.seed = cen;
+            return o;
+        }
+        float4 GhostPS(GhostOut i) : SV_Target
+        {
+            float w = i.w;
+            if (abs(w) < 0.01) discard;
+            float phase = frac(dot(i.seed, float2(12.9898, 78.233))) * 6.2831853;
+            float pulse = 0.55 + 0.45 * sin(Time * 3.0 + phase);
+            float3 born = float3(0.30, 1.0, 0.85);   // cyan-mint: may be created
+            float3 shed = float3(1.0, 0.35, 0.5);    // rose: may be removed
+            float3 col = w >= 0.0 ? born : shed;
+            float a = (w >= 0.0 ? w * 0.42 : (-w) * 0.32) * pulse;
             return float4(col, a);
         }
 
