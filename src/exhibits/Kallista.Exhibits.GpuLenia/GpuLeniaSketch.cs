@@ -23,13 +23,13 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
 
     public string Title => "Kallista · Lenia";
 
-    private static readonly string[] SpeciesNames = { "Coral", "Soup", "Rings", "Nova" };
+    private static readonly string[] SpeciesNames = { "Flux", "Waves", "Rings", "Storm" };
     private static readonly string[] ColorNames = { "Inferno", "Ice", "Spectrum", "Emerald" };
 
     private int _colorMode;
     private float _r = 13f;
-    private float _mu = 0.30f;
-    private float _sigma = 0.050f;
+    private float _mu = 0.25f;
+    private float _sigma = 0.028f;
     private float _dt = 0.10f;
     private Vector4 _beta = new(1, 0, 0, 0);
     private uint _shells = 1;
@@ -91,8 +91,8 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     public IReadOnlyList<SketchSlider> Sliders => new[]
     {
         new SketchSlider { Name = "Radius", Min = 6, Max = MaxR, Default = 13, Steps = MaxR - 6, Format = "0", OnChanged = v => _r = (float)v },
-        new SketchSlider { Name = "Center", Min = 0.05, Max = 0.45, Default = 0.30, Format = "0.000", OnChanged = v => _mu = (float)v },
-        new SketchSlider { Name = "Width", Min = 0.005, Max = 0.10, Default = 0.050, Format = "0.000", OnChanged = v => _sigma = (float)v },
+        new SketchSlider { Name = "Center", Min = 0.05, Max = 0.45, Default = 0.25, Format = "0.000", OnChanged = v => _mu = (float)v },
+        new SketchSlider { Name = "Width", Min = 0.005, Max = 0.10, Default = 0.028, Format = "0.000", OnChanged = v => _sigma = (float)v },
         new SketchSlider { Name = "Step", Min = 0.02, Max = 0.25, Default = 0.10, Format = "0.000", OnChanged = v => _dt = (float)v },
         new SketchSlider { Name = "Speed", Min = 1, Max = 5, Default = 1, Steps = 4, Format = "0", OnChanged = v => _speed = (int)v },
         new SketchSlider { Name = "Exposure", Min = 0.4, Max = 3, Default = 1.2, Format = "0.00", OnChanged = v => _exposure = (float)v },
@@ -102,10 +102,10 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     {
         switch (i)
         {
-            case 0: _r = 13f; _mu = 0.30f; _sigma = 0.050f; _dt = 0.10f; _beta = new(1, 0, 0, 0); _shells = 1; break; // dense churning coral
-            case 1: _r = 12f; _mu = 0.27f; _sigma = 0.048f; _dt = 0.12f; _beta = new(1, 0, 0, 0); _shells = 1; break; // lighter lively soup
-            case 2: _r = 15f; _mu = 0.25f; _sigma = 0.045f; _dt = 0.10f; _beta = new(1, 0, 0, 0); _shells = 1; break; // larger ring structures
-            case 3: _r = 13f; _mu = 0.33f; _sigma = 0.058f; _dt = 0.09f; _beta = new(1, 0, 0, 0); _shells = 1; break; // bright turbulent nova
+            case 0: _r = 13f; _mu = 0.25f; _sigma = 0.028f; _dt = 0.10f; _beta = new(1, 0, 0, 0); _shells = 1; break; // steady perpetual churn
+            case 1: _r = 13f; _mu = 0.23f; _sigma = 0.024f; _dt = 0.10f; _beta = new(1, 0, 0, 0); _shells = 1; break; // pulsing blooms of life
+            case 2: _r = 15f; _mu = 0.26f; _sigma = 0.030f; _dt = 0.10f; _beta = new(1, 0, 0, 0); _shells = 1; break; // larger, slower ring forms
+            case 3: _r = 12f; _mu = 0.24f; _sigma = 0.026f; _dt = 0.11f; _beta = new(1, 0, 0, 0); _shells = 1; break; // small, busy, turbulent
         }
         RequestReseed();
     }
