@@ -33,7 +33,7 @@ public sealed unsafe class GpuTilingSketch : IGpuSketch, IConfigurableSketch
     private float _trailFade = 0.06f;
     private float _deposit = 1.0f;
     private float _exposure = 1.1f;
-    private float _scheduleSpeed = 0.5f;
+    private float _scheduleSpeed = 0.21f;
 
     private readonly Random _rng = new();
 
@@ -115,7 +115,7 @@ public sealed unsafe class GpuTilingSketch : IGpuSketch, IConfigurableSketch
         new SketchSlider { Name = "Trail", Min = 0.01, Max = 0.2, Default = 0.06, Format = "0.000", OnChanged = v => _trailFade = (float)v },
         new SketchSlider { Name = "Deposit", Min = 0.1, Max = 3, Default = 1.0, Format = "0.00", OnChanged = v => _deposit = (float)v },
         new SketchSlider { Name = "Exposure", Min = 0.2, Max = 3, Default = 1.1, Format = "0.00", OnChanged = v => _exposure = (float)v },
-        new SketchSlider { Name = "Schedule", Min = 0, Max = 2, Default = 0.5, Format = "0.00", OnChanged = v => _scheduleSpeed = (float)v },
+        new SketchSlider { Name = "Schedule", Min = 0, Max = 2, Default = 0.21, Format = "0.00", OnChanged = v => _scheduleSpeed = (float)v },
     };
 
     private struct SimParams
