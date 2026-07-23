@@ -23,6 +23,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private const int ThreadGroupSize = 256;
     private const int DeflationDepth = 5;
     private const int WorldSize = 2048;   // square world (trail + mask) texture
+    private const int ReduceSize = 256;   // downsampled trail for per-tile brightness
 
     private static readonly string[] ColorModeNames = { "Amber", "Ice", "Spectrum", "Viridian" };
     private static readonly string[] BorderNames = { "Off", "Gray", "Contrast" };
@@ -37,6 +38,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private float _deposit = 1.0f;
     private float _exposure = 1.1f;
     private int _maxTiles = 120;
+    private float _flowPull = 0.6f;
 
     private readonly Random _rng = new();
 
@@ -113,6 +115,13 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
     private int _texHeight;
     private bool _clearTrails = true;
 
+    private ComPtr<ID3D11Texture2D> _reduceTex;
+    private ComPtr<ID3D11RenderTargetView> _reduceRtv;
+    private ComPtr<ID3D11ShaderResourceView> _reduceSrv;
+    private ComPtr<ID3D11Texture2D> _stagingTex;
+    private ComPtr<ID3D11PixelShader> _reducePs;
+    private readonly float[] _reduceData = new float[ReduceSize * ReduceSize];
+
     public IReadOnlyList<SketchOption> Options => new[]
     {
         new SketchOption { Name = "Color", Choices = ColorModeNames, DefaultIndex = 3, OnSelected = i => _colorMode = i },
@@ -127,6 +136,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         new SketchSlider { Name = "Trail", Min = 0.01, Max = 0.2, Default = 0.06, Format = "0.000", OnChanged = v => _trailFade = (float)v },
         new SketchSlider { Name = "Deposit", Min = 0.1, Max = 3, Default = 1.0, Format = "0.00", OnChanged = v => _deposit = (float)v },
         new SketchSlider { Name = "Exposure", Min = 0.2, Max = 3, Default = 1.1, Format = "0.00", OnChanged = v => _exposure = (float)v },
+        new SketchSlider { Name = "Flow pull", Min = 0, Max = 1, Default = 0.6, Format = "0.00", OnChanged = v => _flowPull = (float)v },
     };
 
     private struct SimParams
@@ -177,6 +187,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         CreateConstantBuffer();
         CreateStates();
         CreateSizedResources(ctx);
+        CreateReduceResources();
     }
 
     // ---- Penrose P3 generation: deflation of Robinson triangles ----
@@ -422,8 +433,8 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         return visited.Count == total;
     }
 
-    // Grow by filling concavities, shrink by shaving protrusions, never disconnect:
-    // the board stays one compact, morphing container instead of scattered islands.
+    // Grow toward the flow's bright crests, shed its dim troughs -- while staying a
+    // single compact connected container. FlowPull blends flow vs pure geometry.
     private void DoLifecycleEvent()
     {
         int present = PresentCount();
@@ -432,38 +443,46 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         else if (present < Math.Max(6, (int)(_maxTiles * 0.6))) add = true;
         else add = _rng.NextDouble() < 0.5;
 
+        float maxB = 1e-6f;
+        for (int t = 0; t < _tileCount; t++)
+            if (_tileTarget[t] > 0.5f) maxB = MathF.Max(maxB, TileBrightness(t));
+
+        float Score(float normB, int presentNeighbors)
+            => _flowPull * normB + (1f - _flowPull) * (presentNeighbors / 4f) + (float)_rng.NextDouble() * 0.02f;
+
         if (add)
         {
-            // Frontier: absent tiles touching the blob. Prefer the most-enclosed one
-            // (max present neighbours) so we fill dents rather than sprout spikes.
-            int best = -1, bestScore = -1;
-            var ties = new List<int>();
+            // Frontier absent tiles: reach out from the brightest, most-enclosed edges.
+            int best = -1;
+            float bestScore = -1f;
             for (int t = 0; t < _tileCount; t++)
             {
                 if (_tileTarget[t] > 0.5f) continue;
                 int pn = PresentNeighbors(t);
                 if (pn == 0) continue;
-                if (pn > bestScore) { bestScore = pn; ties.Clear(); ties.Add(t); }
-                else if (pn == bestScore) ties.Add(t);
+                float nb = 0f;
+                foreach (int n in _adjacency[t]) if (_tileTarget[n] > 0.5f) nb = MathF.Max(nb, TileBrightness(n));
+                float score = Score(nb / maxB, pn);
+                if (score > bestScore) { bestScore = score; best = t; }
             }
-            if (ties.Count > 0) { best = ties[_rng.Next(ties.Count)]; _tileTarget[best] = 1f; }
+            if (best >= 0) _tileTarget[best] = 1f;
         }
         else
         {
             if (present <= 6) return;
-            // Boundary tiles (some absent neighbour, or on the patch edge), tried from
-            // fewest present neighbours up; take the first whose removal keeps it connected.
-            var boundary = new List<int>();
+            // Boundary tiles ranked dim-and-spiky first; take the first that stays connected.
+            var cand = new List<(int t, float score)>();
             for (int t = 0; t < _tileCount; t++)
             {
                 if (_tileTarget[t] < 0.5f) continue;
                 bool onBoundary = _adjacency[t].Length < 4;
                 if (!onBoundary)
                     foreach (int n in _adjacency[t]) if (_tileTarget[n] < 0.5f) { onBoundary = true; break; }
-                if (onBoundary) boundary.Add(t);
+                if (!onBoundary) continue;
+                cand.Add((t, Score(TileBrightness(t) / maxB, PresentNeighbors(t))));
             }
-            foreach (int t in boundary.OrderBy(_ => _rng.Next()).ThenBy(PresentNeighbors))
-                if (StaysConnectedWithout(t)) { _tileTarget[t] = 0f; break; }
+            foreach (var c in cand.OrderBy(c => c.score))
+                if (StaysConnectedWithout(c.t)) { _tileTarget[c.t] = 0f; break; }
         }
     }
 
@@ -505,6 +524,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         byte[] blurHPs = ctx.Compile(ShaderSource, "BlurHPS", "ps_5_0");
         byte[] blurVPs = ctx.Compile(ShaderSource, "BlurVPS", "ps_5_0");
         byte[] tmPs = ctx.Compile(ShaderSource, "TonemapPS", "ps_5_0");
+        byte[] reducePs = ctx.Compile(ShaderSource, "ReducePS", "ps_5_0");
 
         fixed (byte* p = cs) SilkMarshal.ThrowHResult(_device.CreateComputeShader(p, (nuint)cs.Length, (ID3D11ClassLinkage*)null, _moveCs.GetAddressOf()));
         fixed (byte* p = fsVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)fsVs.Length, (ID3D11ClassLinkage*)null, _fullscreenVs.GetAddressOf()));
@@ -520,6 +540,7 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         fixed (byte* p = blurHPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurHPs.Length, (ID3D11ClassLinkage*)null, _blurHPs.GetAddressOf()));
         fixed (byte* p = blurVPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurVPs.Length, (ID3D11ClassLinkage*)null, _blurVPs.GetAddressOf()));
         fixed (byte* p = tmPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)tmPs.Length, (ID3D11ClassLinkage*)null, _tonemapPs.GetAddressOf()));
+        fixed (byte* p = reducePs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)reducePs.Length, (ID3D11ClassLinkage*)null, _reducePs.GetAddressOf()));
     }
 
     private void CreateParticleBuffer()
@@ -712,6 +733,62 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         tex.Dispose(); tex = default;
     }
 
+    private void CreateReduceResources()
+    {
+        _reduceTex = CreateTarget(ReduceSize, ReduceSize, Format.FormatR32Float, out _reduceRtv, out _reduceSrv);
+        var sdesc = new Texture2DDesc
+        {
+            Width = ReduceSize, Height = ReduceSize, MipLevels = 1, ArraySize = 1,
+            Format = Format.FormatR32Float, SampleDesc = new SampleDesc(1, 0),
+            Usage = Usage.Staging, BindFlags = 0, CPUAccessFlags = (uint)CpuAccessFlag.Read,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateTexture2D(&sdesc, (SubresourceData*)null, _stagingTex.GetAddressOf()));
+    }
+
+    // Downsample the trail and read it back so the lifecycle can 'feel' the flow.
+    private void ReadTrailBrightness(ID3D11ShaderResourceView* trail)
+    {
+        SetViewport(ReduceSize, ReduceSize);
+        ID3D11RenderTargetView* rtv = _reduceRtv.Handle;
+        _context.OMSetRenderTargets(1, &rtv, (ID3D11DepthStencilView*)null);
+        _context.OMSetBlendState((ID3D11BlendState*)null, (float*)null, 0xffffffff);
+        _context.IASetInputLayout((ID3D11InputLayout*)null);
+        _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3DPrimitiveTopologyTrianglelist);
+        _context.VSSetShader(_fullscreenVs, (ID3D11ClassInstance**)null, 0);
+        _context.PSSetShader(_reducePs, (ID3D11ClassInstance**)null, 0);
+        ID3D11SamplerState* samp = _sampler.Handle;
+        _context.PSSetSamplers(0, 1, &samp);
+        _context.PSSetShaderResources(0, 1, &trail);
+        _context.Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrv = null;
+        _context.PSSetShaderResources(0, 1, &nullSrv);
+
+        _context.CopyResource((ID3D11Resource*)_stagingTex.Handle, (ID3D11Resource*)_reduceTex.Handle);
+        MappedSubresource m = default;
+        SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_stagingTex.Handle, 0, Map.Read, 0, ref m));
+        for (int y = 0; y < ReduceSize; y++)
+        {
+            float* frow = (float*)((byte*)m.PData + y * (int)m.RowPitch);
+            for (int x = 0; x < ReduceSize; x++) _reduceData[y * ReduceSize + x] = frow[x];
+        }
+        _context.Unmap((ID3D11Resource*)_stagingTex.Handle, 0);
+    }
+
+    private float TileBrightness(int t)
+    {
+        Vector2 c = _tileCentroid[t];
+        int px = Math.Clamp((int)(c.X * ReduceSize), 0, ReduceSize - 1);
+        int py = Math.Clamp((int)(c.Y * ReduceSize), 0, ReduceSize - 1);
+        float s = 0; int n = 0;
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int x = Math.Clamp(px + dx, 0, ReduceSize - 1), y = Math.Clamp(py + dy, 0, ReduceSize - 1);
+                s += _reduceData[y * ReduceSize + x]; n++;
+            }
+        return s / n;
+    }
+
     public void Render(GpuContext ctx, FrameInfo frame)
     {
         if (_clearTrails)
@@ -724,6 +801,11 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
 
         float t = (float)frame.TotalSeconds;
         float dt = (float)Math.Clamp(frame.DeltaSeconds, 0, 1.0 / 20);
+        if (_seeded && t >= _nextEventTime)
+        {
+            ID3D11ShaderResourceView* lastTrail = _readIsA ? _trailSrvA.Handle : _trailSrvB.Handle;
+            ReadTrailBrightness(lastTrail);
+        }
         UpdateLifecycle(t, dt);
         UploadFloatBuffer(_tilePBuffer, _tileP);
         UploadFloatBuffer(_tileCdfBuffer, _tileCdf);
@@ -936,6 +1018,9 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
         DisposeTarget(ref _trailTexB, ref _trailRtvB, ref _trailSrvB);
         DisposeTarget(ref _trailTexA, ref _trailRtvA, ref _trailSrvA);
         _sampler.Dispose(); _alphaBlend.Dispose(); _additiveBlend.Dispose();
+        _reducePs.Dispose();
+        _stagingTex.Dispose();
+        DisposeTarget(ref _reduceTex, ref _reduceRtv, ref _reduceSrv);
         _tileCdfSrv.Dispose(); _tileCdfBuffer.Dispose();
         _tilePSrv.Dispose(); _tilePBuffer.Dispose();
         _tileVertsSrv.Dispose(); _tileVertsBuffer.Dispose();
@@ -1180,6 +1265,16 @@ public sealed unsafe class GpuPenroseSketch : IGpuSketch, IConfigurableSketch
             float vig = smoothstep(0.95, 0.35, length(q));
             mapped *= lerp(0.85, 1.0, vig);
             return float4(mapped, 1.0);
+        }
+
+        // Downsample the trail to a low-res brightness map (read back to CPU).
+        float4 ReducePS(FSOut i) : SV_Target
+        {
+            float s = 0.0;
+            [unroll] for (int y = -1; y <= 2; y++)
+                [unroll] for (int x = -1; x <= 2; x++)
+                    s += Tex0.SampleLevel(Samp, i.uv + float2(x - 0.5, y - 0.5) * (1.0 / 300.0), 0).r;
+            return float4(s / 16.0, 0, 0, 1);
         }
         """;
 }
