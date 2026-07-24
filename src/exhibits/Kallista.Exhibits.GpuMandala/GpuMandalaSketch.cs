@@ -411,7 +411,8 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
 
             float grain = Math.Clamp(MathF.Sqrt(activity / GrainRef), 0f, 1f);
             // Pan the grain toward the moving sand; widen the image as the pattern spreads out.
-            float pan = Math.Clamp(centroidX * 1.4f, -1f, 1f);
+            // (centroidX is negated so screen-left maps to the left channel -- the odd sign bug.)
+            float pan = Math.Clamp(-centroidX * 1.4f, -1f, 1f);
             float stereoWidth = Math.Clamp(0.3f + radialSpread * 2.0f, 0f, 1f);
             _audio?.SetGrain(grain, _soundOn, _level, pan, stereoWidth);
 
@@ -421,7 +422,7 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
             if (_soundOn && spike > SpikeThreshold && _framesSinceStrike >= BellMinFrames)
             {
                 float size = Math.Clamp(spike / SpikeScale, 0f, 1f);
-                float bellPan = Math.Clamp(centroidX * 1.4f + (float)(_rng.NextDouble() - 0.5) * 0.6f, -1f, 1f);
+                float bellPan = Math.Clamp(-centroidX * 1.4f + (float)(_rng.NextDouble() - 0.5) * 0.6f, -1f, 1f);
                 _audio?.Strike(size, bellPan);
                 _framesSinceStrike = 0;
             }
