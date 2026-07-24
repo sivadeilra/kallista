@@ -46,31 +46,33 @@ static class Program
 
         var synth = new GrainBowlSynth { Level = 0.7f };
         int sr = synth.WaveFormat.SampleRate;
-        File.WriteAllText(log, "Mandala audio probe: grain bed + bowl strikes\n\n");
+        File.WriteAllText(log, "Mandala audio probe: grain bed + bowls + stereo\n" +
+            "expect: pan<0 => L louder than R; pan>0 => R louder; width raises L/R difference\n\n");
 
-        // (label, grainLevel, seconds, strikeSize (>=0 fires one bowl at segment start))
-        (string label, float grain, double sec, float strike)[] segments =
+        // (label, grain, seconds, strikeSize (>=0 fires), strikePan, grainPan, grainWidth)
+        (string label, float grain, double sec, float strike, float sPan, float gPan, float gWidth)[] segments =
         {
-            ("silence",       0.00f, 1.5, -1f),
-            ("faint grain",   0.15f, 2.5, -1f),
-            ("small bowl",    0.15f, 3.0, 0.15f),
-            ("busy grain",    0.60f, 2.5, -1f),
-            ("mid bowl",      0.20f, 3.5, 0.5f),
-            ("big bowl",      0.10f, 5.0, 1.0f),
-            ("silence tail",  0.00f, 2.0, -1f),
+            ("silence",        0.00f, 1.5, -1f, 0f,  0.0f, 0.3f),
+            ("grain centre",   0.40f, 2.0, -1f, 0f,  0.0f, 0.3f),
+            ("grain LEFT",     0.40f, 2.0, -1f, 0f, -0.9f, 0.3f),
+            ("grain RIGHT",    0.40f, 2.0, -1f, 0f,  0.9f, 0.3f),
+            ("grain WIDE",     0.40f, 2.0, -1f, 0f,  0.0f, 1.0f),
+            ("bowl LEFT",      0.10f, 3.0, 0.5f, -0.9f, 0.0f, 0.3f),
+            ("bowl RIGHT",     0.10f, 3.0, 0.5f,  0.9f, 0.0f, 0.3f),
+            ("silence tail",   0.00f, 2.0, -1f, 0f,  0.0f, 0.3f),
         };
 
         const int block = 1024;
         float[] buf = new float[block * 2];
         using var writer = new WaveFileWriter(wavPath, synth.WaveFormat);
 
-        foreach (var (label, grain, sec, strike) in segments)
+        foreach (var (label, grain, sec, strike, sPan, gPan, gWidth) in segments)
         {
-            synth.SetGrain(grain, true);
-            if (strike >= 0f) synth.Strike(strike);
+            synth.SetGrain(grain, true, gPan, gWidth);
+            if (strike >= 0f) synth.Strike(strike, sPan);
             int totalFrames = (int)(sec * sr);
             int done = 0;
-            double sumSq = 0; double peak = 0; long nSamp = 0;
+            double sumL = 0, sumR = 0; double peak = 0; long nSamp = 0;
             while (done < totalFrames)
             {
                 int frames = Math.Min(block, totalFrames - done);
@@ -78,15 +80,16 @@ static class Program
                 writer.WriteSamples(buf, 0, frames * 2);
                 for (int i = 0; i < frames; i++)
                 {
-                    float v = buf[i * 2];
-                    sumSq += v * v; nSamp++;
-                    double a = Math.Abs(v);
+                    float l = buf[i * 2], r = buf[i * 2 + 1];
+                    sumL += l * l; sumR += r * r; nSamp++;
+                    double a = Math.Max(Math.Abs(l), Math.Abs(r));
                     if (a > peak) peak = a;
                 }
                 done += frames;
             }
-            double rms = Math.Sqrt(sumSq / Math.Max(1, nSamp));
-            File.AppendAllText(log, $"{label,-14} grain={grain:0.00} strike={strike,5:0.00}  RMS={rms:0.0000}  peak={peak:0.000}\n");
+            double rmsL = Math.Sqrt(sumL / Math.Max(1, nSamp));
+            double rmsR = Math.Sqrt(sumR / Math.Max(1, nSamp));
+            File.AppendAllText(log, $"{label,-14} RMS_L={rmsL:0.0000}  RMS_R={rmsR:0.0000}  L/R={(rmsR > 1e-6 ? rmsL / rmsR : 0):0.00}  peak={peak:0.000}\n");
         }
 
         File.AppendAllText(log, $"\nWAV: {wavPath}\n");

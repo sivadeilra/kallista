@@ -35,19 +35,22 @@ public sealed class GrainBowlSynth : ISampleProvider
         public double Amp;
         public double Age;        // seconds since strike
         public double Decay;      // fundamental decay time (s)
+        public double Pan;        // -1 left .. +1 right
         public double P0, P1, P2, P3;
     }
 
     private readonly Bowl[] _bowls = new Bowl[MaxVoices];
-    private readonly ConcurrentQueue<(float size, double pitch)> _strikes = new();
+    private readonly ConcurrentQueue<(float size, double pitch, float pan)> _strikes = new();
 
-    // Grain bed state.
+    // Grain bed state (two decorrelated noise streams for a stereo field).
     private uint _rng = 0x1234567u;
-    private double _grainSmooth;
-    private double _hp, _lp;      // one-pole filter memories
+    private double _grainSmooth, _panSmooth, _widthSmooth;
+    private double _hpL, _lpL, _hpR, _lpR;
     private double _levelSmooth;
 
     private volatile float _grainTarget;
+    private volatile float _panTarget;
+    private volatile float _widthTarget;
     private volatile bool _enabled;
 
     /// <summary>Master level (0..1).</summary>
@@ -55,21 +58,23 @@ public sealed class GrainBowlSynth : ISampleProvider
 
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(SR, 2);
 
-    /// <summary>Continuous avalanche-activity level (0..1) driving the grain bed.</summary>
-    public void SetGrain(float level, bool enabled)
+    /// <summary>Continuous grain controls: activity level, stereo pan (-1..1) and width (0..1).</summary>
+    public void SetGrain(float level, bool enabled, float pan, float width)
     {
         _grainTarget = level;
+        _panTarget = Math.Clamp(pan, -1f, 1f);
+        _widthTarget = Math.Clamp(width, 0f, 1f);
         _enabled = enabled;
     }
 
-    /// <summary>Strike a bowl for a discrete avalanche. size in [0,1] -> depth, length, loudness.</summary>
-    public void Strike(float size)
+    /// <summary>Strike a bowl for a discrete avalanche. size -> depth/length/loudness; pan -> L/R.</summary>
+    public void Strike(float size, float pan)
     {
         size = Math.Clamp(size, 0f, 1f);
         int idx = (int)Math.Round((1.0 - size) * (Pitches.Length - 1));
         idx = Math.Clamp(idx, 0, Pitches.Length - 1);
         double pitch = Pitches[idx] * (1.0 + (NextFloat() - 0.5) * 0.01); // tiny natural spread
-        _strikes.Enqueue((size, pitch));
+        _strikes.Enqueue((size, pitch, Math.Clamp(pan, -1f, 1f)));
     }
 
     private float NextFloat()
@@ -82,26 +87,40 @@ public sealed class GrainBowlSynth : ISampleProvider
     {
         // Assign any pending strikes to free (or oldest) voices.
         while (_strikes.TryDequeue(out var s))
-            TriggerBowl(s.size, s.pitch);
+            TriggerBowl(s.size, s.pitch, s.pan);
 
         int frames = count / 2;
         float grainT = _enabled ? _grainTarget : 0f;
         float levelT = _enabled ? Level : 0f;
+        float panT = _panTarget;
+        float widthT = _widthTarget;
 
         for (int f = 0; f < frames; f++)
         {
             _grainSmooth += (grainT - _grainSmooth) * 0.0006;
             _levelSmooth += (levelT - _levelSmooth) * 0.00004;
+            _panSmooth += (panT - _panSmooth) * 0.0006;
+            _widthSmooth += (widthT - _widthSmooth) * 0.0006;
 
-            // Grain bed: white noise band-limited to a soft "sand" band, gated by activity.
-            double white = NextFloat() * 2.0 - 1.0;
-            _hp += (white - _hp) * 0.10;                 // remove lows
-            double band = white - _hp;
-            _lp += (band - _lp) * 0.45;                  // soften highs
-            double grain = _lp * _grainSmooth * 0.5;
+            // Two decorrelated "sand" noise streams, band-limited.
+            double wl = NextFloat() * 2.0 - 1.0;
+            _hpL += (wl - _hpL) * 0.10; double bl = wl - _hpL; _lpL += (bl - _lpL) * 0.45;
+            double wr = NextFloat() * 2.0 - 1.0;
+            _hpR += (wr - _hpR) * 0.10; double br = wr - _hpR; _lpR += (br - _lpR) * 0.45;
 
-            // Bowls.
-            double bowls = 0.0;
+            // Width: blend from mono (correlated) to fully decorrelated stereo.
+            double mid = (_lpL + _lpR) * 0.5;
+            double gL = mid + (_lpL - mid) * _widthSmooth;
+            double gR = mid + (_lpR - mid) * _widthSmooth;
+
+            // Equal-power pan from the avalanche centroid.
+            double th = (_panSmooth + 1.0) * 0.78539816;   // (pan+1) * pi/4
+            double pgL = Math.Cos(th), pgR = Math.Sin(th);
+            double grainL = gL * _grainSmooth * 0.7 * pgL;
+            double grainR = gR * _grainSmooth * 0.7 * pgR;
+
+            // Bowls, each panned to where its avalanche happened.
+            double bowlsL = 0.0, bowlsR = 0.0;
             for (int v = 0; v < MaxVoices; v++)
             {
                 if (!_bowls[v].Active) continue;
@@ -112,7 +131,10 @@ public sealed class GrainBowlSynth : ISampleProvider
                 double s1 = Math.Sin(b.P1) * PartialGain[1] * Math.Exp(-b.Age / (b.Decay * 0.6));
                 double s2 = Math.Sin(b.P2) * PartialGain[2] * Math.Exp(-b.Age / (b.Decay * 0.4));
                 double s3 = Math.Sin(b.P3) * PartialGain[3] * Math.Exp(-b.Age / (b.Decay * 0.28));
-                bowls += b.Amp * (s0 + s1 + s2 + s3);
+                double bs = b.Amp * (s0 + s1 + s2 + s3);
+                double bth = (b.Pan + 1.0) * 0.78539816;
+                bowlsL += bs * Math.Cos(bth);
+                bowlsR += bs * Math.Sin(bth);
                 b.P0 += 2.0 * Math.PI * b.F0 * Ratio[0] / SR;
                 b.P1 += 2.0 * Math.PI * b.F0 * Ratio[1] / SR;
                 b.P2 += 2.0 * Math.PI * b.F0 * Ratio[2] / SR;
@@ -120,14 +142,15 @@ public sealed class GrainBowlSynth : ISampleProvider
                 b.Age += 1.0 / SR;
             }
 
-            double outv = Math.Tanh((grain + bowls * 0.5) * _levelSmooth * 1.1);
-            buffer[offset + 2 * f] = (float)outv;
-            buffer[offset + 2 * f + 1] = (float)outv;
+            double outL = Math.Tanh((grainL + bowlsL * 0.5) * _levelSmooth * 1.1);
+            double outR = Math.Tanh((grainR + bowlsR * 0.5) * _levelSmooth * 1.1);
+            buffer[offset + 2 * f] = (float)outL;
+            buffer[offset + 2 * f + 1] = (float)outR;
         }
         return count;
     }
 
-    private void TriggerBowl(float size, double pitch)
+    private void TriggerBowl(float size, double pitch, float pan)
     {
         int slot = -1;
         double oldest = -1;
@@ -143,6 +166,7 @@ public sealed class GrainBowlSynth : ISampleProvider
             Amp = 0.25 + 0.55 * size,
             Age = 0,
             Decay = 1.8 + 4.5 * size,
+            Pan = pan,
             P0 = 0, P1 = 0, P2 = 0, P3 = 0,
         };
     }
@@ -174,13 +198,13 @@ public sealed class MandalaAudio : IDisposable
         }
     }
 
-    public void SetGrain(float level, bool enabled, float master)
+    public void SetGrain(float level, bool enabled, float master, float pan, float width)
     {
         _synth.Level = master;
-        _synth.SetGrain(level, enabled);
+        _synth.SetGrain(level, enabled, pan, width);
     }
 
-    public void Strike(float size) => _synth.Strike(size);
+    public void Strike(float size, float pan) => _synth.Strike(size, pan);
 
     public void Dispose()
     {

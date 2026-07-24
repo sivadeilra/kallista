@@ -98,6 +98,7 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
     private int _framesSinceStrike = 999;
     private float _prevFade = 1f;
     private double _activityBaseline;
+    private readonly Random _rng = new();
 
     // Mapping from avalanche size (cells changed this frame) to sound. The grain bed uses a
     // compressed (sqrt) curve so faint patters and big swells both read; bowls are struck on
@@ -265,13 +266,13 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         SilkMarshal.ThrowHResult(_device.CreateShaderResourceView((ID3D11Resource*)snap.Handle, (ShaderResourceViewDesc*)null, ssrv.GetAddressOf()));
         _snapshotTex = snap; _snapshotSrv = ssrv;
 
-        _reduceTex = CreateTarget(ReduceSize, ReduceSize, Format.FormatR32Float, out _reduceRtv, out _reduceSrv);
+        _reduceTex = CreateTarget(ReduceSize, ReduceSize, Format.FormatR32G32B32A32Float, out _reduceRtv, out _reduceSrv);
 
         ComPtr<ID3D11Texture2D> staging = default;
         var stdesc = new Texture2DDesc
         {
             Width = ReduceSize, Height = ReduceSize, MipLevels = 1, ArraySize = 1,
-            Format = Format.FormatR32Float, SampleDesc = new SampleDesc(1, 0),
+            Format = Format.FormatR32G32B32A32Float, SampleDesc = new SampleDesc(1, 0),
             Usage = Usage.Staging, BindFlags = 0, CPUAccessFlags = (uint)CpuAccessFlag.Read,
         };
         SilkMarshal.ThrowHResult(_device.CreateTexture2D(&stdesc, (SubresourceData*)null, staging.GetAddressOf()));
@@ -388,39 +389,50 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         MappedSubresource mapped = default;
         if (_context.Map((ID3D11Resource*)_reduceStaging.Handle, 0, Map.Read, 0, ref mapped) >= 0)
         {
-            double sum = 0;
+            double sum = 0, sumX = 0, sumR = 0;
             byte* basePtr = (byte*)mapped.PData;
             for (int y = 0; y < ReduceSize; y++)
             {
                 float* row = (float*)(basePtr + (nuint)y * mapped.RowPitch);
                 for (int x = 0; x < ReduceSize; x++)
-                    sum += row[x];
+                {
+                    sum += row[x * 4];
+                    sumX += row[x * 4 + 1];
+                    sumR += row[x * 4 + 2];
+                }
             }
             _context.Unmap((ID3D11Resource*)_reduceStaging.Handle, 0);
 
             float activity = (float)sum;   // cells changed this frame = avalanche size
+            float centroidX = sum > 1 ? (float)(sumX / sum) : 0f;   // -1..1, left/right of the field
+            float radialSpread = sum > 1 ? (float)(sumR / sum) : 0f; // 0..1, how far out the sand moved
             _framesSinceStrike++;
             _activityBaseline += (activity - _activityBaseline) * 0.06;
 
             float grain = Math.Clamp(MathF.Sqrt(activity / GrainRef), 0f, 1f);
-            _audio?.SetGrain(grain, _soundOn, _level);
+            // Pan the grain toward the moving sand; widen the image as the pattern spreads out.
+            float pan = Math.Clamp(centroidX * 1.4f, -1f, 1f);
+            float stereoWidth = Math.Clamp(0.3f + radialSpread * 2.0f, 0f, 1f);
+            _audio?.SetGrain(grain, _soundOn, _level, pan, stereoWidth);
 
-            // Bowls ring on avalanches that spike above the slow baseline.
+            // Bowls ring on avalanches that spike above the slow baseline, panned to the event
+            // with a little scatter so overlapping strikes spread across the field.
             float spike = activity - (float)_activityBaseline;
             if (_soundOn && spike > SpikeThreshold && _framesSinceStrike >= BellMinFrames)
             {
                 float size = Math.Clamp(spike / SpikeScale, 0f, 1f);
-                _audio?.Strike(size);
+                float bellPan = Math.Clamp(centroidX * 1.4f + (float)(_rng.NextDouble() - 0.5) * 0.6f, -1f, 1f);
+                _audio?.Strike(size, bellPan);
                 _framesSinceStrike = 0;
             }
 
-            // The Tibetan sweep: a single deep bowl struck as the dissolve begins.
+            // The Tibetan sweep: a single deep bowl struck (centred) as the dissolve begins.
             if (_soundOn && _sweepFade < 0.999f && _prevFade >= 0.999f)
-                _audio?.Strike(1.0f);
+                _audio?.Strike(1.0f, 0f);
             _prevFade = _sweepFade;
 
             if (_telemetryOn && (_frameCounter % 2 == 0))
-                File.AppendAllText(_telemetryPath!, $"{_frameCounter},{frame.TotalSeconds:0.000},{activity:0},{grain:0.000},{spike:0}\n");
+                File.AppendAllText(_telemetryPath!, $"{_frameCounter},{frame.TotalSeconds:0.000},{activity:0},{grain:0.000},{centroidX:0.000},{radialSpread:0.000}\n");
         }
     }
 
@@ -690,20 +702,27 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         }
 
         // Avalanche activity: count cells that changed since the frame's snapshot, over an 8x8
-        // block. Summed on the CPU this is the frame's avalanche footprint (its size).
+        // block, and accumulate their x-position and radius so the CPU can recover the activity
+        // centroid (stereo pan) and spread (stereo width).
         float4 ActivityPS(FSOut i) : SV_Target
         {
             int2 blk = int2(i.pos.xy) * 8;
-            float cnt = 0.0;
+            float cnt = 0.0, sx = 0.0, sr = 0.0;
             [unroll] for (int dy = 0; dy < 8; dy++)
             {
                 [unroll] for (int dx = 0; dx < 8; dx++)
                 {
                     int2 c = blk + int2(dx, dy);
-                    if (StateTex.Load(int3(c, 0)) != SnapTex.Load(int3(c, 0))) cnt += 1.0;
+                    if (StateTex.Load(int3(c, 0)) != SnapTex.Load(int3(c, 0)))
+                    {
+                        float2 nrm = (float2(c) / SimRes - 0.5) * 2.0;   // [-1,1]
+                        cnt += 1.0;
+                        sx += nrm.x;
+                        sr += saturate(length(nrm));
+                    }
                 }
             }
-            return float4(cnt, 0.0, 0.0, 1.0);
+            return float4(cnt, sx, sr, 0.0);
         }
 
         float4 BrightPS(FSOut i) : SV_Target
