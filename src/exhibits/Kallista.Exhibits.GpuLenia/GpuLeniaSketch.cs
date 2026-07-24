@@ -143,12 +143,15 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     {
         switch (i)
         {
-            // Rivals: mutual inhibition -> immiscible territories, two-phase labyrinth.
-            case 0: _rB = 13f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(1.0f, -0.62f, -0.62f, 1.0f); break;
-            // Hunter: A drawn to B, B harmed by A -> predator/prey waves and spirals.
-            case 1: _rB = 10f; _muB = 0.24f; _sigmaB = 0.030f; _w = new(1.0f, 0.75f, -0.75f, 1.0f); break;
-            // Symbiotes: mutual cross-activation -> composite creatures, differentiated tissue.
-            case 2: _rB = 13f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(0.85f, 0.5f, 0.5f, 0.85f); break;
+            // Rivals: soft mutual inhibition -> interpenetrating two-phase labyrinth that
+            // coarsens slowly; the frontier stays alive for a long time before any winner.
+            case 0: _rB = 13f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(1.0f, -0.50f, -0.50f, 1.0f); break;
+            // Hunter: predator A needs prey (self-term below sustaining, boosted by B); prey B
+            // is only gently suppressed by A -> sustained waves instead of instant extinction.
+            case 1: _rB = 9f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(0.90f, 0.50f, -0.40f, 1.0f); break;
+            // Symbiotes: B has a wide kernel and cannot sustain itself; it only lives as a skin
+            // hugging A's bodies (A mildly boosted back) -> legible differentiated tissue.
+            case 2: _rB = 16f; _muB = 0.24f; _sigmaB = 0.030f; _w = new(0.92f, 0.35f, 0.70f, 0.55f); break;
             // Nested: gentle coupling + scale separation -> fine filigree threading coarse lobes.
             case 3: _rB = 8f; _muB = 0.26f; _sigmaB = 0.028f; _w = new(1.0f, 0.32f, 0.32f, 1.0f); break;
         }
