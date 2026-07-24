@@ -15,6 +15,7 @@
     <Project Path="src/exhibits/Kallista.Exhibits.GpuPhysarum/Kallista.Exhibits.GpuPhysarum.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuPhysarumWorlds/Kallista.Exhibits.GpuPhysarumWorlds.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuQuincunx/Kallista.Exhibits.GpuQuincunx.csproj" />
+    <Project Path="src/exhibits/Kallista.Exhibits.GpuRepose/Kallista.Exhibits.GpuRepose.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuTiling/Kallista.Exhibits.GpuTiling.csproj" />
   </Folder>
 </Solution>
