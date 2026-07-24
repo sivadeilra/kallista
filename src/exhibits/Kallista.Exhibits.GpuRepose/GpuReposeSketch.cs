@@ -86,7 +86,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private int _typeNext;       // chamber type at world -2 (next, filling)
     private int _colored;        // 1 if grains currently carry colour
     private int _seqIdx;         // position in the director's sequence
-    private static readonly int[] Sequence = { 0, 2, 0, 1, 3, 1 };  // Pins, Colour, Pins, Hourglass, Bleach, Hourglass
+    private static readonly int[] Sequence = { 0, 2, 4, 0, 3, 1 };  // Pins, Colour, Wind, Pins, Bleach, Hourglass
     private float _settleT;
     private float _camY;         // world Y shown at board-space centre
     private float _gate;         // 0..1 openness of the current chamber's floor
@@ -99,6 +99,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private const float ColorSplitR = 0.16f;
     private const float ColorPaintY = 0.15f;  // below this line, grains take their side's colour
     private const float BleachY = 0.5f;       // bleacher wash line (below it, colour resets to sand)
+    private const float WindForce = 0.6f;     // steady horizontal breeze in the wind chamber
+    private const float WindPostYc = -0.5f;   // obstacle posts: centre y, half extents
+    private const float WindPostHW = 0.035f;
+    private const float WindPostHH = 0.42f;
+    private static readonly float[] WindPostX = { -0.45f, 0.0f, 0.45f };
     private float _pinFade = 1f;
 
     private int _boardMode;
@@ -450,7 +455,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         else if (_stage == 1)
         {
             _settleT += dt;
-            if (_settleT > 1.6f && MeanKineticEnergy() < 0.02f)
+            if ((_settleT > 1.6f && MeanKineticEnergy() < 0.02f) || _settleT > 5f)
                 _stage = 2;
         }
         else if (_stage == 2)
@@ -559,6 +564,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 CollideHourglass(xi, ly, vxi, vyi, ref fx, ref fy);
             else if (ctype == 2)
                 CollideColoring(xi, ly, vxi, vyi, ref fx, ref fy);
+            else if (ctype == 4)
+            {
+                float wf = current ? (1f - _gate) : 1f;   // wind + posts fade as the chamber drains
+                CollideWind(xi, ly, vxi, vyi, wf, ref fx, ref fy);
+            }
 
             // Outer walls (world-invariant in x).
             if (xi > _wall - R) { float ov = xi - (_wall - R); fx += -Kn * ov - Cn * vxi; fy -= Mu * Kn * ov * MathF.Sign(vyi); }
@@ -724,6 +734,40 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 if (ly < BleachY) _colorTag[i] = 0;
             }
         });
+    }
+
+    // Wind chamber: a steady breeze plus obstacle posts. Sand blows against the posts into drifts;
+    // both wind and posts fade (wf -> 0) as the chamber drains, so the drifts collapse and fall.
+    private void CollideWind(float xi, float ly, float vxi, float vyi, float wf, ref float fx, ref float fy)
+    {
+        fx += WindForce * wf;
+        for (int p = 0; p < WindPostX.Length; p++)
+        {
+            float dxp = xi - WindPostX[p], dyp = ly - WindPostYc;
+            float sd = BoxSdf(dxp, dyp, WindPostHW, WindPostHH);
+            if (sd >= R) continue;
+            const float e = 0.0015f;
+            float gx = BoxSdf(dxp + e, dyp, WindPostHW, WindPostHH) - BoxSdf(dxp - e, dyp, WindPostHW, WindPostHH);
+            float gy = BoxSdf(dxp, dyp + e, WindPostHW, WindPostHH) - BoxSdf(dxp, dyp - e, WindPostHW, WindPostHH);
+            float gl = MathF.Sqrt(gx * gx + gy * gy);
+            if (gl < 1e-6f) continue;
+            float nxn = gx / gl, nyn = gy / gl;
+            float overlap = R - sd;
+            float vn = vxi * nxn + vyi * nyn;
+            float fn = (Kn * overlap - Cn * vn) * wf;
+            if (fn < 0f) fn = 0f;
+            fx += fn * nxn; fy += fn * nyn;
+            float vtx = vxi - vn * nxn, vty = vyi - vn * nyn;
+            float vtm = MathF.Sqrt(vtx * vtx + vty * vty);
+            if (vtm > 1e-6f) { float ft = MathF.Min(Mu * fn, Ct * vtm) / vtm; fx -= ft * vtx; fy -= ft * vty; }
+        }
+    }
+
+    private static float BoxSdf(float px, float py, float hx, float hy)
+    {
+        float dx = MathF.Abs(px) - hx, dy = MathF.Abs(py) - hy;
+        float ox = MathF.Max(dx, 0f), oy = MathF.Max(dy, 0f);
+        return MathF.Sqrt(ox * ox + oy * oy) + MathF.Min(MathF.Max(dx, dy), 0f);
     }
 
     private static float ShapeSdf(float dx, float dy, int shape, float r)
@@ -1023,6 +1067,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             if (shape == 2) { float2 q = abs(d); return max(q.x, q.y) - r; }
             return length(d) - r;
         }
+        float boxSDF(float2 p, float2 h) { float2 d = abs(p) - h; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0); }
 
         float4 BackgroundPS(FSOut i) : SV_Target
         {
@@ -1090,6 +1135,18 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             else if (type == 3)
             {
                 col = lerp(col, float3(0.55, 0.55, 0.60), smoothstep(0.02, 0.0, abs(ly - 0.5)) * 0.4);
+            }
+            // Wind chamber: obstacle posts that fade as the chamber drains.
+            else if (type == 4)
+            {
+                float wfade = draining ? (1.0 - Gate) : 1.0;
+                float px3[3] = { -0.45, 0.0, 0.45 };
+                [unroll] for (int wp = 0; wp < 3; wp++)
+                {
+                    float sd = boxSDF(float2(b.x - px3[wp], ly + 0.5), float2(0.035, 0.42));
+                    col = lerp(col, float3(0.27, 0.26, 0.30), smoothstep(0.006, -0.004, sd) * 0.75 * wfade);
+                    col += float3(0.20, 0.20, 0.24) * smoothstep(0.004, 0.0, abs(sd)) * wfade * 0.3;
+                }
             }
 
             // Floor: a hopper funnel that guides sand to the central drain while emptying.
