@@ -86,7 +86,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private int _typeNext;       // chamber type at world -2 (next, filling)
     private int _colored;        // 1 if grains currently carry colour
     private int _seqIdx;         // position in the director's sequence
-    private static readonly int[] Sequence = { 0, 2, 4, 0, 3, 1 };  // Pins, Colour, Wind, Pins, Bleach, Hourglass
+    private static readonly int[] Sequence = { 0, 5, 2, 4, 0, 3, 1 };  // Pins, Vortex, Colour, Wind, Pins, Bleach, Hourglass
     private float _settleT;
     private float _camY;         // world Y shown at board-space centre
     private float _gate;         // 0..1 openness of the current chamber's floor
@@ -104,6 +104,9 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private const float WindPostHW = 0.035f;
     private const float WindPostHH = 0.42f;
     private static readonly float[] WindPostX = { -0.45f, 0.0f, 0.45f };
+    private const float VortexY = -0.35f;     // vortex swirl centre
+    private const float VortexSwirl = 1.5f;   // tangential force
+    private const float VortexInward = 1.1f;  // radial pull toward the sink
     private float _pinFade = 1f;
 
     private int _boardMode;
@@ -182,10 +185,10 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         Array.Clear(_colorTag);
         _released = 0;
         _stage = 0;
-        _typeCur = 0;
-        _typeNext = 2;
-        _colored = 0;
+        _typeCur = Sequence[0];
         _seqIdx = 1;
+        _typeNext = Sequence[1];
+        _colored = 0;
         _settleT = 0;
         _camY = 0;
         _gate = 0;
@@ -568,6 +571,14 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             {
                 float wf = current ? (1f - _gate) : 1f;   // wind + posts fade as the chamber drains
                 CollideWind(xi, ly, vxi, vyi, wf, ref fx, ref fy);
+            }
+            else if (ctype == 5)
+            {
+                float wf = current ? (1f - _gate) : 1f;   // swirl fades as the chamber drains
+                float rx = xi, ry = ly - VortexY;
+                float rr = MathF.Sqrt(rx * rx + ry * ry) + 1e-3f;
+                fx += (VortexSwirl * (-ry / rr) + VortexInward * (-rx / rr)) * wf;
+                fy += (VortexSwirl * (rx / rr) + VortexInward * (-ry / rr)) * wf;
             }
 
             // Outer walls (world-invariant in x).
@@ -1147,6 +1158,14 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                     col = lerp(col, float3(0.27, 0.26, 0.30), smoothstep(0.006, -0.004, sd) * 0.75 * wfade);
                     col += float3(0.20, 0.20, 0.24) * smoothstep(0.004, 0.0, abs(sd)) * wfade * 0.3;
                 }
+            }
+            // Vortex chamber: faint concentric rings + a dark central sink.
+            else if (type == 5)
+            {
+                float rr = length(float2(b.x, ly + 0.35));
+                float rings = sin(rr * 42.0) * 0.5 + 0.5;
+                col += float3(0.06, 0.06, 0.10) * rings * saturate(1.0 - rr) * 0.35;
+                col = lerp(col, float3(0.03, 0.03, 0.06), smoothstep(0.13, 0.0, rr) * 0.6);
             }
 
             // Floor: a hopper funnel that guides sand to the central drain while emptying.
