@@ -10,3 +10,6 @@ obj/
 # Local artifacts
 [Ll]ogs/
 *.log
+
+# Throwaway exhibit capture output
+captures/

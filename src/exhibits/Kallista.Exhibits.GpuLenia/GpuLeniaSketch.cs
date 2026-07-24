@@ -45,6 +45,8 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     private float _muB = 0.25f;
     private float _sigmaB = 0.028f;
     private Vector4 _w = new(1, 0, 0, 1); // interaction matrix: wAA, wAB, wBA, wBB
+    private float _crossAB;               // radius at which A senses B (0 => use A's own radius)
+    private float _crossBA;               // radius at which B senses A (0 => use B's own radius)
     private Vector2 _seedOffsetB;
 
     private bool _needReseed = true;
@@ -128,7 +130,7 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
     {
         _twoSpecies = i == 1;
         if (_twoSpecies) ApplyRelation(_relation);
-        else _w = new(1, 0, 0, 1);
+        else { _w = new(1, 0, 0, 1); _crossAB = 0; _crossBA = 0; }
         RequestReseed();
     }
 
@@ -145,15 +147,17 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
         {
             // Rivals: soft mutual inhibition -> interpenetrating two-phase labyrinth that
             // coarsens slowly; the frontier stays alive for a long time before any winner.
-            case 0: _rB = 13f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(1.0f, -0.50f, -0.50f, 1.0f); break;
-            // Hunter: predator A needs prey (self-term below sustaining, boosted by B); prey B
-            // is only gently suppressed by A -> sustained waves instead of instant extinction.
-            case 1: _rB = 9f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(0.90f, 0.50f, -0.40f, 1.0f); break;
-            // Symbiotes: B has a wide kernel and cannot sustain itself; it only lives as a skin
-            // hugging A's bodies (A mildly boosted back) -> legible differentiated tissue.
-            case 2: _rB = 16f; _muB = 0.24f; _sigmaB = 0.030f; _w = new(0.92f, 0.35f, 0.70f, 0.55f); break;
+            case 0: _rB = 13f; _muB = 0.25f; _sigmaB = 0.028f; _w = new(1.0f, -0.50f, -0.50f, 1.0f); _crossAB = 0f; _crossBA = 0f; break;
+            // Hunter: predator A barely self-sustains and is fed by prey it senses at range;
+            // prey B self-sustains but is consumed by CLOSE predators, so it survives in refuges.
+            // A living, perpetually-churning two-species labyrinth (no global extinction).
+            case 1: _rB = 11f; _muB = 0.26f; _sigmaB = 0.030f; _w = new(0.92f, 0.45f, -0.55f, 1.0f); _crossAB = 17f; _crossBA = 7f; break;
+            // Symbiotes: each species prefers the OTHER at a distance (wide cross ring), so
+            // instead of piling onto the same stripes they interleave -> distinct red & blue
+            // tissue sitting side by side, each with its own scale and ideal density.
+            case 2: _rB = 9f; _muB = 0.30f; _sigmaB = 0.030f; _w = new(0.95f, 0.55f, 0.55f, 0.95f); _crossAB = 18f; _crossBA = 15f; break;
             // Nested: gentle coupling + scale separation -> fine filigree threading coarse lobes.
-            case 3: _rB = 8f; _muB = 0.26f; _sigmaB = 0.028f; _w = new(1.0f, 0.32f, 0.32f, 1.0f); break;
+            case 3: _rB = 8f; _muB = 0.26f; _sigmaB = 0.028f; _w = new(1.0f, 0.32f, 0.32f, 1.0f); _crossAB = 0f; _crossBA = 0f; break;
         }
     }
 
@@ -193,9 +197,9 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
         public float SigmaB;
         public uint TwoSpecies;
         public Vector2 SeedOffsetB;
+        public float CrossRAB;
+        public float CrossRBA;
 #pragma warning disable CS0649
-        public float Pad0;
-        public float Pad1;
         public float Pad2;
         public float Pad3;
 #pragma warning restore CS0649
@@ -389,6 +393,8 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
             W = _w,
             TwoSpecies = _twoSpecies ? 1u : 0u,
             SeedOffsetB = _seedOffsetB,
+            CrossRAB = _crossAB,
+            CrossRBA = _crossBA,
         };
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_cb.Handle, 0, Map.WriteDiscard, 0, ref mapped));
@@ -529,8 +535,8 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
             float SigmaB;
             uint TwoSpecies;
             float2 SeedOffsetB;
-            float Pad0;
-            float Pad1;
+            float CrossRAB;
+            float CrossRBA;
             float Pad2;
             float Pad3;
         };
@@ -645,10 +651,15 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
                 return float4(ns, 0, 0, 1);
             }
 
-            // ---- Two species. Each destination reads BOTH fields through its own kernel;
-            // the interaction matrix W mixes them into each species' potential. ----
-            float sumAA = 0, sumAB = 0, wA = 0;   // kernel A sensing field A / field B
-            float sumBA = 0, sumBB = 0, wB = 0;   // kernel B sensing field A / field B
+            // ---- Two species. Self-interaction uses each species' own ring kernel; the CROSS
+            // interaction is sensed through a separate ring at an "ideal distance", so a species
+            // can prefer the other nearby, at arm's length, or anywhere between. ----
+            float crAB = CrossRAB > 0.5 ? CrossRAB : R;   // radius at which A senses B
+            float crBA = CrossRBA > 0.5 ? CrossRBA : RB;  // radius at which B senses A
+            float sumAA = 0, wAself = 0;   // A sensing A (self, radius R)
+            float sumBB = 0, wBself = 0;   // B sensing B (self, radius RB)
+            float sumAB = 0, wABc = 0;     // A sensing B (cross, radius crAB)
+            float sumBA = 0, wBAc = 0;     // B sensing A (cross, radius crBA)
             [loop] for (int dy = -18; dy <= 18; dy++)
             {
                 [loop] for (int dx = -18; dx <= 18; dx++)
@@ -657,24 +668,16 @@ public sealed unsafe class GpuLeniaSketch : IGpuSketch, IConfigurableSketch, IPo
                     float2 d = float2(dx, dy);
                     float len = length(d);
                     float2 fld = Tex0.SampleLevel(Samp, i.uv + d * texel, 0).rg;
-                    float rrA = len / R;
-                    if (rrA <= 1.0)
-                    {
-                        float kA = kernelCore(rrA);
-                        sumAA += kA * fld.r; sumAB += kA * fld.g; wA += kA;
-                    }
-                    float rrB = len / RB;
-                    if (rrB <= 1.0)
-                    {
-                        float kB = kernelCore(rrB);
-                        sumBA += kB * fld.r; sumBB += kB * fld.g; wB += kB;
-                    }
+                    if (len <= R)    { float k = kernelCore(len / R);    sumAA += k * fld.r; wAself += k; }
+                    if (len <= RB)   { float k = kernelCore(len / RB);   sumBB += k * fld.g; wBself += k; }
+                    if (len <= crAB) { float k = kernelCore(len / crAB); sumAB += k * fld.g; wABc += k; }
+                    if (len <= crBA) { float k = kernelCore(len / crBA); sumBA += k * fld.r; wBAc += k; }
                 }
             }
-            float meanAA = wA > 1e-6 ? sumAA / wA : 0.0;
-            float meanAB = wA > 1e-6 ? sumAB / wA : 0.0;
-            float meanBA = wB > 1e-6 ? sumBA / wB : 0.0;
-            float meanBB = wB > 1e-6 ? sumBB / wB : 0.0;
+            float meanAA = wAself > 1e-6 ? sumAA / wAself : 0.0;
+            float meanBB = wBself > 1e-6 ? sumBB / wBself : 0.0;
+            float meanAB = wABc > 1e-6 ? sumAB / wABc : 0.0;
+            float meanBA = wBAc > 1e-6 ? sumBA / wBAc : 0.0;
             float UA = W.x * meanAA + W.y * meanAB;
             float UB = W.z * meanBA + W.w * meanBB;
             float nA = saturate(cur.r + Dt * growth(UA, Mu, Sigma));
