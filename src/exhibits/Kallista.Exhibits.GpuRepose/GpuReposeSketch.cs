@@ -65,6 +65,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private readonly float[] _ay = new float[MaxGrains];
     private readonly float[] _shade = new float[MaxGrains];
     private readonly byte[] _active = new byte[MaxGrains];
+    private readonly byte[] _colorTag = new byte[MaxGrains];   // 0 sand, 1 blue, 2 red (persists across chambers)
     private readonly float[] _gpu = new float[MaxGrains * 4];
 
     // Spatial hash grid (a moving vertical window that follows the camera).
@@ -83,6 +84,9 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private int _stage;
     private int _typeCur;        // chamber type at world 0 (current)
     private int _typeNext;       // chamber type at world -2 (next, filling)
+    private int _colored;        // 1 if grains currently carry colour
+    private int _seqIdx;         // position in the director's sequence
+    private static readonly int[] Sequence = { 0, 2, 0, 1, 3, 1 };  // Pins, Colour, Pins, Hourglass, Bleach, Hourglass
     private float _settleT;
     private float _camY;         // world Y shown at board-space centre
     private float _gate;         // 0..1 openness of the current chamber's floor
@@ -91,6 +95,10 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private const float NeckHalf = 0.11f;   // hourglass shelf hole half-width
     private const float NeckY = 0.30f;      // shelf sits above centre; the lower bulb holds the packet
     private const float ShelfSlope = 0.4f;  // gentle funnel on the shelf (drains to the hole, no fling)
+    private const float ColorSplitY = 0.5f;   // coloring-chamber splitter disc centre
+    private const float ColorSplitR = 0.16f;
+    private const float ColorPaintY = 0.15f;  // below this line, grains take their side's colour
+    private const float BleachY = 0.5f;       // bleacher wash line (below it, colour resets to sand)
     private float _pinFade = 1f;
 
     private int _boardMode;
@@ -166,10 +174,13 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private void Restart()
     {
         Array.Clear(_active);
+        Array.Clear(_colorTag);
         _released = 0;
         _stage = 0;
         _typeCur = 0;
-        _typeNext = 1;
+        _typeNext = 2;
+        _colored = 0;
+        _seqIdx = 1;
         _settleT = 0;
         _camY = 0;
         _gate = 0;
@@ -350,7 +361,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         UpdateConstants(ctx, (float)frame.TotalSeconds);
 
         if (_diagPath != null && (++_diagFrame % 30 == 0))
-            File.AppendAllText(_diagPath, $"f={_diagFrame} stage={_stage} rel={_released} camY={_camY:0.00} gate={_gate:0.00} ke={MeanKineticEnergy():0.00000} below={FractionBelow(-1f):0.00} slots=[{SlotHistogram()}]\n");
+            File.AppendAllText(_diagPath, $"f={_diagFrame} stage={_stage} cur={_typeCur} next={_typeNext} colored={ColoredCount()} camY={_camY:0.00} ke={MeanKineticEnergy():0.00000} below={FractionBelow(-1f):0.00}\n");
 
         ID3D11Buffer* cb = _cb.Handle;
         _context.VSSetConstantBuffers(0, 1, &cb);
@@ -402,6 +413,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 _vy[idx] = -0.2f;
                 _shade[idx] = 0.35f + (float)_rng.NextDouble() * 0.65f;
                 _active[idx] = 1;
+                _colorTag[idx] = 0;
             }
         }
 
@@ -426,6 +438,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                     _py[i] += vy * sub;
                 });
             }
+            ApplyChamberState(count);
         }
 
         // Stage machine: pour -> settle (bell forms) -> drain (gate opens, sand falls) -> rebase.
@@ -544,6 +557,8 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 CollidePins(xi, ly, vxi, vyi, ref fx, ref fy);
             else if (ctype == 1)
                 CollideHourglass(xi, ly, vxi, vyi, ref fx, ref fy);
+            else if (ctype == 2)
+                CollideColoring(xi, ly, vxi, vyi, ref fx, ref fy);
 
             // Outer walls (world-invariant in x).
             if (xi > _wall - R) { float ov = xi - (_wall - R); fx += -Kn * ov - Cn * vxi; fy -= Mu * Kn * ov * MathF.Sign(vyi); }
@@ -665,6 +680,52 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         if (vtm > 1e-6f) { float ft = MathF.Min(Mu * fn, Ct * vtm) / vtm; fx -= ft * vtx; fy -= ft * vty; }
     }
 
+    private void CollideColoring(float xi, float ly, float vxi, float vyi, ref float fx, ref float fy)
+    {
+        // A single large disc that splits the incoming stream left/right (one Bernoulli trial),
+        // so grains fall to a side and get painted there. Reuses the soft-sphere circle contact.
+        float dx = xi, dy = ly - ColorSplitY;
+        float d2 = dx * dx + dy * dy;
+        float rr = R + ColorSplitR;
+        if (d2 >= rr * rr || d2 < 1e-12f) return;
+        float dist = MathF.Sqrt(d2);
+        float inv = 1f / dist;
+        float nxn = dx * inv, nyn = dy * inv;
+        float overlap = rr - dist;
+        float vn = vxi * nxn + vyi * nyn;
+        float fn = Kn * overlap - Cn * vn;
+        if (fn < 0f) fn = 0f;
+        fx += fn * nxn; fy += fn * nyn;
+        float vtx = vxi - vn * nxn, vty = vyi - vn * nyn;
+        float vtm = MathF.Sqrt(vtx * vtx + vty * vty);
+        if (vtm > 1e-6f) { float ft = MathF.Min(Mu * fn, Ct * vtm) / vtm; fx -= ft * vtx; fy -= ft * vty; }
+    }
+
+    // Per-grain chamber state: colouring writes a persistent tag; bleaching clears it.
+    private void ApplyChamberState(int count)
+    {
+        Parallel.For(0, count, i =>
+        {
+            if (_active[i] == 0) return;
+            float chOff = MathF.Round(_py[i] * 0.5f) * 2f;
+            float ly = _py[i] - chOff;
+            bool current = MathF.Abs(chOff) < 0.001f;
+            bool above = chOff > 0.001f;
+            int ctype = current ? _typeCur : (above ? -1 : _typeNext);
+            if (ctype == 2)
+            {
+                // Paint once, by the side the grain fell to, when it drops past the paint line.
+                if (ly < ColorPaintY && _colorTag[i] == 0)
+                    _colorTag[i] = (byte)(_px[i] < 0f ? 1 : 2);
+            }
+            else if (ctype == 3)
+            {
+                // Wash: colour returns to sand.
+                if (ly < BleachY) _colorTag[i] = 0;
+            }
+        });
+    }
+
     private static float ShapeSdf(float dx, float dy, int shape, float r)
     {
         if (shape == 1) { float a = MathF.Atan2(dy, dx); float rr = r * (0.55f + 0.45f * MathF.Abs(MathF.Cos(2.5f * a))); return MathF.Sqrt(dx * dx + dy * dy) - rr; }
@@ -696,10 +757,27 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         return tot > 0 ? (float)below / tot : 0f;
     }
 
+    private string ColoredCount()
+    {
+        int blue = 0, red = 0;
+        for (int i = 0; i < _released; i++)
+        {
+            if (_active[i] == 0) continue;
+            if (_colorTag[i] == 1) blue++;
+            else if (_colorTag[i] == 2) red++;
+        }
+        return $"{blue}b/{red}r";
+    }
+
     private int NextChamberType()
     {
-        // Phase 2 director: alternate Pins and Hourglass. A weighted grammar comes later.
-        return _typeCur == 0 ? 1 : 0;
+        // Director: a curated cycle that sets up colour, shows it off through Pins/Hourglass,
+        // then pays it off with a bleach. (A weighted-random grammar can replace this later.)
+        _seqIdx = (_seqIdx + 1) % Sequence.Length;
+        int pick = Sequence[_seqIdx];
+        if (pick == 2) _colored = 1;
+        else if (pick == 3) _colored = 0;
+        return pick;
     }
 
     private string SlotHistogram()
@@ -732,7 +810,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             _gpu[o] = _px[i];
             _gpu[o + 1] = _py[i] - _camY;
             _gpu[o + 2] = _shade[i];
-            _gpu[o + 3] = _active[i] != 0 ? 1f : 0f;
+            _gpu[o + 3] = _active[i] == 0 ? 0f : (1f + _colorTag[i]);
         }
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_grainBuf.Handle, 0, Map.WriteDiscard, 0, ref mapped));
@@ -902,7 +980,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             float2(-1,-1), float2(1,-1), float2(1,1),
             float2(-1,-1), float2(1,1), float2(-1,1)
         };
-        struct GOut { float4 pos : SV_Position; float2 local : TEXCOORD0; float shade : TEXCOORD1; };
+        struct GOut { float4 pos : SV_Position; float2 local : TEXCOORD0; float shade : TEXCOORD1; float tag : TEXCOORD2; };
         GOut GrainVS(uint vid : SV_VertexID)
         {
             uint gi = vid / 6;
@@ -914,6 +992,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             o.pos = float4(boardToClip(g.xy + corner * size), 0, 1);
             o.local = corner;
             o.shade = g.z;
+            o.tag = g.w - 1.0;
             return o;
         }
 
@@ -923,12 +1002,18 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             if (mode == 2) return lerp(float3(0.50, 0.16, 0.05), float3(1.05, 0.72, 0.32), shade);
             return lerp(float3(0.50, 0.38, 0.20), float3(1.0, 0.86, 0.58), shade);
         }
+        float3 grainColor(float tag, uint mode, float shade)
+        {
+            if (tag > 1.5) return lerp(float3(0.55, 0.09, 0.06), float3(1.15, 0.34, 0.24), shade);  // red
+            if (tag > 0.5) return lerp(float3(0.06, 0.13, 0.55), float3(0.30, 0.52, 1.15), shade);  // blue
+            return sandColor(mode, shade);
+        }
         float4 GrainPS(GOut i) : SV_Target
         {
             float d = length(i.local);
             float a = smoothstep(1.0, 0.5, d);
             if (a <= 0.002) discard;
-            float3 col = sandColor(ColorMode, i.shade) * (0.5 + 0.9 * i.shade);
+            float3 col = grainColor(i.tag, ColorMode, i.shade) * (0.5 + 0.9 * i.shade);
             return float4(col * a, a);
         }
 
@@ -987,6 +1072,24 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                     col = lerp(col, float3(0.30, 0.30, 0.34), smoothstep(0.009, 0.0, edge) * 0.55);
                     col += float3(0.22, 0.22, 0.26) * smoothstep(0.005, 0.0, edge) * 0.25;
                 }
+            }
+            // Coloring chamber: a splitter disc + faint paint zones (blue left, red right).
+            else if (type == 2)
+            {
+                float2 sd2 = float2(b.x, ly - 0.5);
+                float sd = length(sd2) - 0.16;
+                col = lerp(col, float3(0.30, 0.30, 0.34), smoothstep(0.006, -0.004, sd) * 0.7);
+                col += float3(0.22, 0.22, 0.26) * smoothstep(0.005, 0.0, abs(sd)) * 0.25;
+                if (ly < 0.15 && ly > FloorY)
+                {
+                    float3 zone = b.x < 0.0 ? float3(0.10, 0.16, 0.45) : float3(0.45, 0.12, 0.12);
+                    col = lerp(col, zone, 0.10);
+                }
+            }
+            // Bleacher chamber: a bright wash line that returns colour to sand.
+            else if (type == 3)
+            {
+                col = lerp(col, float3(0.55, 0.55, 0.60), smoothstep(0.02, 0.0, abs(ly - 0.5)) * 0.4);
             }
 
             // Floor: a hopper funnel that guides sand to the central drain while emptying.
