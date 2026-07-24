@@ -26,6 +26,7 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
     private static readonly string[] LatticeNames = { "Square", "Diagonal" };
     private static readonly string[] ColorNames = { "Sand", "Lapis", "Copperplate", "Ash" };
     private static readonly string[] SweepNames = { "Off", "Breathe" };
+    private static readonly string[] SoundNames = { "Off", "On" };
 
     private int _mode;         // 0 = Reveal (big N at once), 1 = Rain (drip continuously)
     private int _lattice;      // 0 = Square (thr 4), 1 = Diagonal (thr 8)
@@ -51,6 +52,7 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
     private ComPtr<ID3D11PixelShader> _topplePs;
     private ComPtr<ID3D11PixelShader> _seedPs;
     private ComPtr<ID3D11PixelShader> _colorizePs;
+    private ComPtr<ID3D11PixelShader> _activityPs;
     private ComPtr<ID3D11PixelShader> _brightPs;
     private ComPtr<ID3D11PixelShader> _blurHPs;
     private ComPtr<ID3D11PixelShader> _blurVPs;
@@ -81,12 +83,42 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
     private int _texWidth;
     private int _texHeight;
 
+    // ---- Avalanche-activity readback (drives the voice) ----
+    private const int ReduceSize = 64;
+    private ComPtr<ID3D11Texture2D> _snapshotTex;   // state at the start of the frame
+    private ComPtr<ID3D11ShaderResourceView> _snapshotSrv;
+    private ComPtr<ID3D11Texture2D> _reduceTex;     // per-block count of changed cells
+    private ComPtr<ID3D11RenderTargetView> _reduceRtv;
+    private ComPtr<ID3D11ShaderResourceView> _reduceSrv;
+    private ComPtr<ID3D11Texture2D> _reduceStaging;
+
+    private MandalaAudio? _audio;
+    private bool _soundOn;
+    private float _level = 0.6f;
+    private int _framesSinceStrike = 999;
+    private float _prevFade = 1f;
+    private double _activityBaseline;
+
+    // Mapping from avalanche size (cells changed this frame) to sound. The grain bed uses a
+    // compressed (sqrt) curve so faint patters and big swells both read; bowls are struck on
+    // spikes ABOVE a slow running baseline, so both sustained growth (Reveal, few bells) and
+    // discrete drops (Rain, one bell per avalanche) stay sparse.
+    private const float GrainRef = 12000f;     // activity for a full-density grain bed
+    private const float SpikeThreshold = 1200f; // activity above baseline that rings a bowl
+    private const float SpikeScale = 6000f;     // spike -> bowl size 0..1
+    private const int BellMinFrames = 12;       // rate-limit strikes (~0.2 s)
+
+    private string? _telemetryPath;
+    private bool _telemetryOn;
+    private long _frameCounter;
+
     public IReadOnlyList<SketchOption> Options => new[]
     {
         new SketchOption { Name = "Mode", Choices = ModeNames, DefaultIndex = 0, OnSelected = i => { _mode = i; RequestReseed(); } },
         new SketchOption { Name = "Lattice", Choices = LatticeNames, DefaultIndex = 0, OnSelected = i => { _lattice = i; RequestReseed(); } },
         new SketchOption { Name = "Color", Choices = ColorNames, DefaultIndex = 0, OnSelected = i => _colorMode = i },
         new SketchOption { Name = "Sweep", Choices = SweepNames, DefaultIndex = 1, OnSelected = i => _sweep = i },
+        new SketchOption { Name = "Sound", Choices = SoundNames, DefaultIndex = 0, OnSelected = SetSound },
     };
 
     public IReadOnlyList<SketchSlider> Sliders => new[]
@@ -95,7 +127,18 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         new SketchSlider { Name = "Drop", Min = 0, Max = 3000, Default = 500, Steps = 60, Format = "0", OnChanged = v => _drop = (int)v },
         new SketchSlider { Name = "Topples", Min = 1, Max = 200, Default = 60, Steps = 199, Format = "0", OnChanged = v => _topples = (int)v },
         new SketchSlider { Name = "Exposure", Min = 0.4, Max = 3, Default = 1.3, Format = "0.00", OnChanged = v => _exposure = (float)v },
+        new SketchSlider { Name = "Volume", Min = 0.0, Max = 1.0, Default = 0.6, Format = "0.00", OnChanged = v => _level = (float)v },
     };
+
+    private void SetSound(int i)
+    {
+        _soundOn = i == 1;
+        if (_soundOn && _audio == null)
+        {
+            _audio = new MandalaAudio();
+            _audio.Start();
+        }
+    }
 
     private void RequestReseed() => _needReseed = true;
 
@@ -126,6 +169,9 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         CreateConstantBuffer();
         CreateStates();
         CreateSizedResources(ctx);
+        CreateActivityResources();
+        _telemetryPath = Environment.GetEnvironmentVariable("KALLISTA_MANDALA_LOG");
+        _telemetryOn = !string.IsNullOrEmpty(_telemetryPath);
         _needReseed = true;
     }
 
@@ -135,6 +181,7 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         byte[] topplePs = ctx.Compile(ShaderSource, "TopplePS", "ps_5_0");
         byte[] seedPs = ctx.Compile(ShaderSource, "SeedPS", "ps_5_0");
         byte[] colorizePs = ctx.Compile(ShaderSource, "ColorizePS", "ps_5_0");
+        byte[] activityPs = ctx.Compile(ShaderSource, "ActivityPS", "ps_5_0");
         byte[] brightPs = ctx.Compile(ShaderSource, "BrightPS", "ps_5_0");
         byte[] blurHPs = ctx.Compile(ShaderSource, "BlurHPS", "ps_5_0");
         byte[] blurVPs = ctx.Compile(ShaderSource, "BlurVPS", "ps_5_0");
@@ -144,6 +191,7 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         fixed (byte* p = topplePs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)topplePs.Length, (ID3D11ClassLinkage*)null, _topplePs.GetAddressOf()));
         fixed (byte* p = seedPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)seedPs.Length, (ID3D11ClassLinkage*)null, _seedPs.GetAddressOf()));
         fixed (byte* p = colorizePs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)colorizePs.Length, (ID3D11ClassLinkage*)null, _colorizePs.GetAddressOf()));
+        fixed (byte* p = activityPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)activityPs.Length, (ID3D11ClassLinkage*)null, _activityPs.GetAddressOf()));
         fixed (byte* p = brightPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)brightPs.Length, (ID3D11ClassLinkage*)null, _brightPs.GetAddressOf()));
         fixed (byte* p = blurHPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurHPs.Length, (ID3D11ClassLinkage*)null, _blurHPs.GetAddressOf()));
         fixed (byte* p = blurVPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurVPs.Length, (ID3D11ClassLinkage*)null, _blurVPs.GetAddressOf()));
@@ -202,6 +250,34 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
 
     public void Resize(GpuContext ctx) => CreateSizedResources(ctx);
 
+    // Snapshot (state at frame start), a 64x64 changed-cell count target, and a staging copy.
+    private void CreateActivityResources()
+    {
+        ComPtr<ID3D11Texture2D> snap = default;
+        var sdesc = new Texture2DDesc
+        {
+            Width = SimSize, Height = SimSize, MipLevels = 1, ArraySize = 1,
+            Format = Format.FormatR32Uint, SampleDesc = new SampleDesc(1, 0),
+            Usage = Usage.Default, BindFlags = (uint)BindFlag.ShaderResource,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateTexture2D(&sdesc, (SubresourceData*)null, snap.GetAddressOf()));
+        ComPtr<ID3D11ShaderResourceView> ssrv = default;
+        SilkMarshal.ThrowHResult(_device.CreateShaderResourceView((ID3D11Resource*)snap.Handle, (ShaderResourceViewDesc*)null, ssrv.GetAddressOf()));
+        _snapshotTex = snap; _snapshotSrv = ssrv;
+
+        _reduceTex = CreateTarget(ReduceSize, ReduceSize, Format.FormatR32Float, out _reduceRtv, out _reduceSrv);
+
+        ComPtr<ID3D11Texture2D> staging = default;
+        var stdesc = new Texture2DDesc
+        {
+            Width = ReduceSize, Height = ReduceSize, MipLevels = 1, ArraySize = 1,
+            Format = Format.FormatR32Float, SampleDesc = new SampleDesc(1, 0),
+            Usage = Usage.Staging, BindFlags = 0, CPUAccessFlags = (uint)CpuAccessFlag.Read,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateTexture2D(&stdesc, (SubresourceData*)null, staging.GetAddressOf()));
+        _reduceStaging = staging;
+    }
+
     private void CreateSizedResources(GpuContext ctx)
     {
         DisposeTarget(ref _screenTex, ref _screenRtv, ref _screenSrv);
@@ -252,6 +328,14 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
             _sweepStart = t;
         }
 
+        // Snapshot the field before toppling so we can measure this frame's avalanche size.
+        bool needSignals = _soundOn || _telemetryOn;
+        if (needSignals)
+        {
+            ID3D11Texture2D* cur = _readIsA ? _stateTexA.Handle : _stateTexB.Handle;
+            _context.CopyResource((ID3D11Resource*)_snapshotTex.Handle, (ID3D11Resource*)cur);
+        }
+
         SetViewport(SimSize, SimSize);
         for (int i = 0; i < _topples; i++)
         {
@@ -276,6 +360,68 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         Bloom();
         SetViewport(_texWidth, _texHeight);
         Composite(ctx);
+
+        _frameCounter++;
+        if (needSignals)
+            ReadActivityAndDriveAudio(frame);
+    }
+
+    // Reduce the changed-cell count (this frame's avalanche footprint = its size) and drive the
+    // voice: activity -> grain-bed density; large discrete avalanches -> struck bowls.
+    private void ReadActivityAndDriveAudio(FrameInfo frame)
+    {
+        SetViewport(ReduceSize, ReduceSize);
+        ID3D11RenderTargetView* rtv = _reduceRtv.Handle;
+        _context.OMSetRenderTargets(1, &rtv, (ID3D11DepthStencilView*)null);
+        _context.PSSetShader(_activityPs, (ID3D11ClassInstance**)null, 0);
+        ID3D11ShaderResourceView* cur = _readIsA ? _stateSrvA.Handle : _stateSrvB.Handle;
+        ID3D11ShaderResourceView* snap = _snapshotSrv.Handle;
+        _context.PSSetShaderResources(0, 1, &cur);
+        _context.PSSetShaderResources(3, 1, &snap);
+        _context.Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrv = null;
+        _context.PSSetShaderResources(0, 1, &nullSrv);
+        _context.PSSetShaderResources(3, 1, &nullSrv);
+
+        _context.CopyResource((ID3D11Resource*)_reduceStaging.Handle, (ID3D11Resource*)_reduceTex.Handle);
+
+        MappedSubresource mapped = default;
+        if (_context.Map((ID3D11Resource*)_reduceStaging.Handle, 0, Map.Read, 0, ref mapped) >= 0)
+        {
+            double sum = 0;
+            byte* basePtr = (byte*)mapped.PData;
+            for (int y = 0; y < ReduceSize; y++)
+            {
+                float* row = (float*)(basePtr + (nuint)y * mapped.RowPitch);
+                for (int x = 0; x < ReduceSize; x++)
+                    sum += row[x];
+            }
+            _context.Unmap((ID3D11Resource*)_reduceStaging.Handle, 0);
+
+            float activity = (float)sum;   // cells changed this frame = avalanche size
+            _framesSinceStrike++;
+            _activityBaseline += (activity - _activityBaseline) * 0.06;
+
+            float grain = Math.Clamp(MathF.Sqrt(activity / GrainRef), 0f, 1f);
+            _audio?.SetGrain(grain, _soundOn, _level);
+
+            // Bowls ring on avalanches that spike above the slow baseline.
+            float spike = activity - (float)_activityBaseline;
+            if (_soundOn && spike > SpikeThreshold && _framesSinceStrike >= BellMinFrames)
+            {
+                float size = Math.Clamp(spike / SpikeScale, 0f, 1f);
+                _audio?.Strike(size);
+                _framesSinceStrike = 0;
+            }
+
+            // The Tibetan sweep: a single deep bowl struck as the dissolve begins.
+            if (_soundOn && _sweepFade < 0.999f && _prevFade >= 0.999f)
+                _audio?.Strike(1.0f);
+            _prevFade = _sweepFade;
+
+            if (_telemetryOn && (_frameCounter % 2 == 0))
+                File.AppendAllText(_telemetryPath!, $"{_frameCounter},{frame.TotalSeconds:0.000},{activity:0},{grain:0.000},{spike:0}\n");
+        }
     }
 
     private void UpdateSweep(float t)
@@ -413,6 +559,10 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
 
     public void Dispose()
     {
+        _audio?.Dispose(); _audio = null;
+        _reduceStaging.Dispose();
+        DisposeTarget(ref _reduceTex, ref _reduceRtv, ref _reduceSrv);
+        _snapshotSrv.Dispose(); _snapshotTex.Dispose();
         DisposeTarget(ref _bloomTexB, ref _bloomRtvB, ref _bloomSrvB);
         DisposeTarget(ref _bloomTexA, ref _bloomRtvA, ref _bloomSrvA);
         DisposeTarget(ref _screenTex, ref _screenRtv, ref _screenSrv);
@@ -421,7 +571,7 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         _clampSampler.Dispose();
         _cb.Dispose();
         _tonemapPs.Dispose(); _blurVPs.Dispose(); _blurHPs.Dispose(); _brightPs.Dispose();
-        _colorizePs.Dispose(); _seedPs.Dispose(); _topplePs.Dispose(); _fullscreenVs.Dispose();
+        _activityPs.Dispose(); _colorizePs.Dispose(); _seedPs.Dispose(); _topplePs.Dispose(); _fullscreenVs.Dispose();
     }
 
     private const string ShaderSource = """
@@ -446,6 +596,7 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
         Texture2D<uint> StateTex : register(t0);   // integer heights (topple + colorize)
         Texture2D PostTex0 : register(t1);          // float post-process source
         Texture2D PostTex1 : register(t2);          // float bloom source
+        Texture2D<uint> SnapTex : register(t3);     // heights at the start of the frame
         SamplerState Samp : register(s0);
 
         struct FSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -536,6 +687,23 @@ public sealed unsafe class GpuMandalaSketch : IGpuSketch, IConfigurableSketch, I
             uint h = loadH(c);
             float3 col = heightColor(ColorMode, h) * SweepFade;
             return float4(col, 1.0);
+        }
+
+        // Avalanche activity: count cells that changed since the frame's snapshot, over an 8x8
+        // block. Summed on the CPU this is the frame's avalanche footprint (its size).
+        float4 ActivityPS(FSOut i) : SV_Target
+        {
+            int2 blk = int2(i.pos.xy) * 8;
+            float cnt = 0.0;
+            [unroll] for (int dy = 0; dy < 8; dy++)
+            {
+                [unroll] for (int dx = 0; dx < 8; dx++)
+                {
+                    int2 c = blk + int2(dx, dy);
+                    if (StateTex.Load(int3(c, 0)) != SnapTex.Load(int3(c, 0))) cnt += 1.0;
+                }
+            }
+            return float4(cnt, 0.0, 0.0, 1.0);
         }
 
         float4 BrightPS(FSOut i) : SV_Target

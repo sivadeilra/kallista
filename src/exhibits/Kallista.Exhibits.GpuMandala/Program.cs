@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Linq;
 using Kallista.Canvas;
 using Kallista.Gpu;
+using NAudio.Wave;
 
 static class Program
 {
@@ -21,7 +22,74 @@ static class Program
             return;
         }
 
+        if (args.Length >= 1 && args[0] == "--audioprobe")
+        {
+            RunAudioProbe(args);
+            return;
+        }
+
         Application.Run(new GpuSketchForm(new GpuMandalaSketch()));
+    }
+
+    /// <summary>
+    /// Telemetry tap for the voice. Drives the GrainBowlSynth headless (no device) through a
+    /// scripted sequence -- a grain-level ramp and struck bowls of a few sizes -- writes the
+    /// result to a WAV, and logs per-segment RMS/peak. Verifies that the grain bed tracks the
+    /// activity level, that bowls ring and decay, and that nothing clips.
+    /// </summary>
+    static void RunAudioProbe(string[] args)
+    {
+        string outDir = args.Length >= 2 ? args[1] : @"d:\kallista\captures";
+        Directory.CreateDirectory(outDir);
+        string wavPath = Path.Combine(outDir, "mandala_audio_probe.wav");
+        string log = Path.Combine(outDir, "_mandala_audio_probe.log");
+
+        var synth = new GrainBowlSynth { Level = 0.7f };
+        int sr = synth.WaveFormat.SampleRate;
+        File.WriteAllText(log, "Mandala audio probe: grain bed + bowl strikes\n\n");
+
+        // (label, grainLevel, seconds, strikeSize (>=0 fires one bowl at segment start))
+        (string label, float grain, double sec, float strike)[] segments =
+        {
+            ("silence",       0.00f, 1.5, -1f),
+            ("faint grain",   0.15f, 2.5, -1f),
+            ("small bowl",    0.15f, 3.0, 0.15f),
+            ("busy grain",    0.60f, 2.5, -1f),
+            ("mid bowl",      0.20f, 3.5, 0.5f),
+            ("big bowl",      0.10f, 5.0, 1.0f),
+            ("silence tail",  0.00f, 2.0, -1f),
+        };
+
+        const int block = 1024;
+        float[] buf = new float[block * 2];
+        using var writer = new WaveFileWriter(wavPath, synth.WaveFormat);
+
+        foreach (var (label, grain, sec, strike) in segments)
+        {
+            synth.SetGrain(grain, true);
+            if (strike >= 0f) synth.Strike(strike);
+            int totalFrames = (int)(sec * sr);
+            int done = 0;
+            double sumSq = 0; double peak = 0; long nSamp = 0;
+            while (done < totalFrames)
+            {
+                int frames = Math.Min(block, totalFrames - done);
+                synth.Read(buf, 0, frames * 2);
+                writer.WriteSamples(buf, 0, frames * 2);
+                for (int i = 0; i < frames; i++)
+                {
+                    float v = buf[i * 2];
+                    sumSq += v * v; nSamp++;
+                    double a = Math.Abs(v);
+                    if (a > peak) peak = a;
+                }
+                done += frames;
+            }
+            double rms = Math.Sqrt(sumSq / Math.Max(1, nSamp));
+            File.AppendAllText(log, $"{label,-14} grain={grain:0.00} strike={strike,5:0.00}  RMS={rms:0.0000}  peak={peak:0.000}\n");
+        }
+
+        File.AppendAllText(log, $"\nWAV: {wavPath}\n");
     }
 
     /// <summary>
