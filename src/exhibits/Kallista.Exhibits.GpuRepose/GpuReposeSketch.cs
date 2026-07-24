@@ -86,7 +86,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private int _typeNext;       // chamber type at world -2 (next, filling)
     private int _colored;        // 1 if grains currently carry colour
     private int _seqIdx;         // position in the director's sequence
-    private static readonly int[] Sequence = { 0, 5, 2, 4, 0, 3, 1 };  // Pins, Vortex, Colour, Wind, Pins, Bleach, Hourglass
+    private static readonly int[] Sequence = { 0, 6, 2, 4, 5, 0, 3, 1 };  // Pins, Avalanche, Colour, Wind, Vortex, Pins, Bleach, Hourglass
     private float _settleT;
     private float _camY;         // world Y shown at board-space centre
     private float _gate;         // 0..1 openness of the current chamber's floor
@@ -107,6 +107,9 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private const float VortexY = -0.35f;     // vortex swirl centre
     private const float VortexSwirl = 1.5f;   // tangential force
     private const float VortexInward = 1.1f;  // radial pull toward the sink
+    private const float MesaHW = 0.38f;       // avalanche plateau half-width
+    private const float MesaCY = -0.60f;      // plateau centre y (top at MesaCY+MesaHH)
+    private const float MesaHH = 0.32f;
     private float _pinFade = 1f;
 
     private int _boardMode;
@@ -580,6 +583,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 fx += (VortexSwirl * (-ry / rr) + VortexInward * (-rx / rr)) * wf;
                 fy += (VortexSwirl * (rx / rr) + VortexInward * (-ry / rr)) * wf;
             }
+            else if (ctype == 6)
+            {
+                float wf = current ? (1f - _gate) : 1f;   // plateau fades as the chamber drains
+                CollideAvalanche(xi, ly, vxi, vyi, wf, ref fx, ref fy);
+            }
 
             // Outer walls (world-invariant in x).
             if (xi > _wall - R) { float ov = xi - (_wall - R); fx += -Kn * ov - Cn * vxi; fy -= Mu * Kn * ov * MathF.Sign(vyi); }
@@ -772,6 +780,28 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             float vtm = MathF.Sqrt(vtx * vtx + vty * vty);
             if (vtm > 1e-6f) { float ft = MathF.Min(Mu * fn, Ct * vtm) / vtm; fx -= ft * vtx; fy -= ft * vty; }
         }
+    }
+
+    private void CollideAvalanche(float xi, float ly, float vxi, float vyi, float wf, ref float fx, ref float fy)
+    {
+        // A central plateau: sand piles on its flat top and cascades off the edges at the angle
+        // of repose. The plateau fades (wf -> 0) as the chamber drains so the pile collapses.
+        float sd = BoxSdf(xi, ly - MesaCY, MesaHW, MesaHH);
+        if (sd >= R) return;
+        const float e = 0.0015f;
+        float gx = BoxSdf(xi + e, ly - MesaCY, MesaHW, MesaHH) - BoxSdf(xi - e, ly - MesaCY, MesaHW, MesaHH);
+        float gy = BoxSdf(xi, ly - MesaCY + e, MesaHW, MesaHH) - BoxSdf(xi, ly - MesaCY - e, MesaHW, MesaHH);
+        float gl = MathF.Sqrt(gx * gx + gy * gy);
+        if (gl < 1e-6f) return;
+        float nxn = gx / gl, nyn = gy / gl;
+        float overlap = R - sd;
+        float vn = vxi * nxn + vyi * nyn;
+        float fn = (Kn * overlap - Cn * vn) * wf;
+        if (fn < 0f) fn = 0f;
+        fx += fn * nxn; fy += fn * nyn;
+        float vtx = vxi - vn * nxn, vty = vyi - vn * nyn;
+        float vtm = MathF.Sqrt(vtx * vtx + vty * vty);
+        if (vtm > 1e-6f) { float ft = MathF.Min(Mu * fn, Ct * vtm) / vtm; fx -= ft * vtx; fy -= ft * vty; }
     }
 
     private static float BoxSdf(float px, float py, float hx, float hy)
@@ -1166,6 +1196,14 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 float rings = sin(rr * 42.0) * 0.5 + 0.5;
                 col += float3(0.06, 0.06, 0.10) * rings * saturate(1.0 - rr) * 0.35;
                 col = lerp(col, float3(0.03, 0.03, 0.06), smoothstep(0.13, 0.0, rr) * 0.6);
+            }
+            // Avalanche chamber: a central plateau that fades as the chamber drains.
+            else if (type == 6)
+            {
+                float wfade = draining ? (1.0 - Gate) : 1.0;
+                float sd = boxSDF(float2(b.x, ly + 0.60), float2(0.38, 0.32));
+                col = lerp(col, float3(0.24, 0.23, 0.27), smoothstep(0.006, -0.004, sd) * 0.75 * wfade);
+                col += float3(0.18, 0.18, 0.22) * smoothstep(0.004, 0.0, abs(sd)) * wfade * 0.3;
             }
 
             // Floor: a hopper funnel that guides sand to the central drain while emptying.
