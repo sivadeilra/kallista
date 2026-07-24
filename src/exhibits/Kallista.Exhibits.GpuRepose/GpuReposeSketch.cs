@@ -461,7 +461,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         else if (_stage == 1)
         {
             _settleT += dt;
-            if ((_settleT > 1.6f && MeanKineticEnergy() < 0.02f) || _settleT > 5f)
+            if ((_settleT > 2.4f && MeanKineticEnergy() < 0.02f) || _settleT > 5.5f)
                 _stage = 2;
         }
         else if (_stage == 2)

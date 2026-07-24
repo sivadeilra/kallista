@@ -123,3 +123,41 @@ composes its own stanzas.
 
 The single-board Repose (commit `b29d42e`) remains the guaranteed-good fallback at every
 step; the cycle is grown on top of it, never at its expense.
+
+---
+
+## Built (2026-07)
+
+All five phases are implemented and pushed. The endless fall runs with seven chamber
+types, a weighted-random director, per-grain colour memory, and camera-follow descent.
+
+**Chamber vocabulary realised** (dispatched by world position; each grain feels its
+chamber's forces):
+
+| Type | Chamber | Behaviour |
+|---|---|---|
+| 0 | **Pins** | emergent bell (CLT) in collection slots |
+| 1 | **Hourglass** | shelf-with-hole meters sand into the lower bulb (stable; no steep-funnel fling) |
+| 2 | **Coloring** | splitter disc + paint zones → blue-left / red-right |
+| 3 | **Bleacher** | wash line resets colour to sand |
+| 4 | **Wind** | steady breeze + fading posts → drifts that collapse at drain |
+| 5 | **Vortex** | swirl + inward pull → whirlpool into a central sink |
+| 6 | **Avalanche** | central mesa; sand piles and cascades off the edges at repose |
+
+**Mechanics.** Chambers tile with period 2 in world y; camera baked into the grain upload
+and tiled in the background shader; a hopper **funnel** drain (V floor + central aperture)
+guides all sand out; the world **rebases** +2 once >95 % has handed off (invisible via
+period-2 tiling + camera shift). Per-grain colour is packed into the grain buffer's `w`
+lane and persists across chambers until bleached. Continuously-agitated chambers (Wind,
+Vortex) drain on a timer; settling chambers hold ~2.4 s so the pattern can be admired.
+
+**Stability lessons** (in repo memory): inelastic sand (`Cn` high, e≈0.25), a
+terminal-velocity clamp, and flat/gentle collision surfaces (never steep static funnels
+holding a full column) keep the DEM stable.
+
+**Director.** A weighted grammar: mostly plain chambers, ~25 % chance to set up colour,
+always paid off with a bleach within a few chambers, no immediate repeats.
+
+Commits: Phase 1 `339f10d`, Phase 2 `c9adc27`, Phase 3 `d68adb5`, Phase 4 `d5eb1ef`,
+Phase 5 `77c183b` / `6984cd8` / `6e52a38`.
+
