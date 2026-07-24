@@ -20,11 +20,15 @@ public sealed class DroneSynth : ISampleProvider
     private const int CopiesPerHarmonic = 3;      // -detune, 0, +detune
     private const double Root = 65.406;           // C2, a low warm root
     private const double MaxDetune = 0.03;         // 3% at full incoherence
+    // The global coherence r only swings over a narrow band in normal play (Ring coupling
+    // sits around 0.05-0.2; Wide pushes it high). Rescale that band to [0,1] so the field's
+    // natural motion spans the full timbral change from beating to pure.
+    private const double RLo = 0.03;
+    private const double RHi = 0.35;
 
     private readonly double[] _phase = new double[Harmonics * CopiesPerHarmonic];
     private double _rSmooth;
     private double _levelSmooth;
-    private double _tremPhase;
 
     // Control targets, written by the control thread. float/bool reads are atomic on x64.
     private volatile float _rTarget;
@@ -33,9 +37,6 @@ public sealed class DroneSynth : ISampleProvider
 
     /// <summary>Master level (0..1), gentle by design.</summary>
     public float Level = 0.4f;
-
-    /// <summary>Subtle amplitude breathing driven by the collective drift rate. Off for probes.</summary>
-    public bool Tremolo = true;
 
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(SR, 2);
 
@@ -51,7 +52,6 @@ public sealed class DroneSynth : ISampleProvider
     {
         int frames = count / 2;
         float rT = _rTarget;
-        float omT = _omegaTarget;
         float levelT = _enabled ? Level : 0f;
 
         for (int f = 0; f < frames; f++)
@@ -60,8 +60,10 @@ public sealed class DroneSynth : ISampleProvider
             _rSmooth += (rT - _rSmooth) * 0.0008;       // ~26 ms
             _levelSmooth += (levelT - _levelSmooth) * 0.00005; // ~0.4 s fade in/out
 
-            double detune = MaxDetune * (1.0 - _rSmooth);
-            double bright = 0.4 + 0.6 * _rSmooth;       // sync brightens the upper partials
+            // Coherence, rescaled to the operating band: 0 => beating, 1 => pure unison.
+            double rEff = SmoothStep(RLo, RHi, _rSmooth);
+            double detune = MaxDetune * (1.0 - rEff);
+            double bright = 0.35 + 0.65 * rEff;         // sync brightens the upper partials
 
             double sample = 0.0, norm = 0.0;
             int oi = 0;
@@ -81,20 +83,17 @@ public sealed class DroneSynth : ISampleProvider
             }
             sample /= Math.Max(norm, 1e-6);
 
-            double trem = 1.0;
-            if (Tremolo)
-            {
-                double tr = 0.15 + 0.5 * Math.Min(Math.Abs(omT), 4.0); // Hz
-                _tremPhase += 2.0 * Math.PI * tr / SR;
-                if (_tremPhase > 2.0 * Math.PI) _tremPhase -= 2.0 * Math.PI;
-                trem = 1.0 - 0.12 * (0.5 - 0.5 * Math.Cos(_tremPhase));
-            }
-
-            double outv = Math.Tanh(sample * _levelSmooth * trem * 1.2);
+            double outv = Math.Tanh(sample * _levelSmooth * 1.2);
             buffer[offset + 2 * f] = (float)outv;
             buffer[offset + 2 * f + 1] = (float)outv;
         }
         return count;
+    }
+
+    private static double SmoothStep(double a, double b, double x)
+    {
+        double t = Math.Clamp((x - a) / (b - a), 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
     }
 }
 

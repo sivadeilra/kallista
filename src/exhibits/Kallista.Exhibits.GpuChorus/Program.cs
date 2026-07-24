@@ -45,11 +45,11 @@ static class Program
         string wavPath = Path.Combine(outDir, "chorus_audio_probe.wav");
         string log = Path.Combine(outDir, "_audio_probe.log");
 
-        var synth = new DroneSynth { Tremolo = false, Level = 0.5f };
+        var synth = new DroneSynth { Level = 0.5f };
         int sr = synth.WaveFormat.SampleRate;
         (float r, double sec)[] segments =
         {
-            (0.03f, 3), (0.30f, 3), (0.60f, 3), (0.90f, 3), (0.99f, 3), (0.30f, 3), (0.03f, 3),
+            (0.03f, 3), (0.08f, 3), (0.15f, 3), (0.25f, 3), (0.40f, 3), (0.60f, 3),
         };
 
         File.WriteAllText(log, "Chorus audio probe: detune-collapse verification\n" +
@@ -88,9 +88,8 @@ static class Program
             double mean = stable.Average();
             double sd = Math.Sqrt(stable.Select(x => (x - mean) * (x - mean)).Average());
             double cov = mean > 1e-9 ? sd / mean : 0;
-            double detune = 0.03 * (1.0 - r);
             File.AppendAllText(log,
-                $"r={r:0.00}  detune={detune:0.0000}  meanRMS={mean:0.0000}  peak={peak:0.000}  envMod(cov)={cov:0.0000}\n");
+                $"r={r:0.00}  meanRMS={mean:0.0000}  peak={peak:0.000}  envMod(cov)={cov:0.0000}\n");
         }
 
         File.AppendAllText(log, $"\nWAV: {wavPath}\n");
