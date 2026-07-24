@@ -66,16 +66,25 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private readonly byte[] _active = new byte[MaxGrains];
     private readonly float[] _gpu = new float[MaxGrains * 4];
 
-    // Spatial hash grid.
+    // Spatial hash grid (a moving vertical window that follows the camera).
     private const float CellSize = 2f * R;
+    private const float GridH = 5.4f;
     private const int GridCols = (int)(2f / CellSize) + 2;
-    private readonly int[] _cellHead = new int[GridCols * GridCols];
+    private const int GridRows = (int)(GridH / CellSize) + 2;
+    private readonly int[] _cellHead = new int[GridCols * GridRows];
     private readonly int[] _cellNext = new int[MaxGrains];
+    private float _gridTopY;
 
+    // Endless-fall state. The sand is conserved; chambers are stacked in world space
+    // (period 2 in y) and the camera follows the sand down. Stage 0 pour (once), 1 settle,
+    // 2 drain (the floor gate opens and the bell pours into the chamber below).
     private int _released;
-    private int _phase;          // 0 pouring, 1 resting, 2 panning
-    private float _restT;
-    private float _panT;
+    private int _stage;
+    private float _settleT;
+    private float _camY;         // world Y shown at board-space centre
+    private float _gate;         // 0..1 openness of the current chamber's floor
+    private const float GateHalf = 0.16f;   // half-width of the drain aperture when fully open
+    private const float FunnelSlope = 1.2f; // draining floor becomes a V that funnels to the drain
     private float _pinFade = 1f;
 
     private int _boardMode;
@@ -152,9 +161,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     {
         Array.Clear(_active);
         _released = 0;
-        _phase = 0;
-        _restT = 0;
-        _panT = 0;
+        _stage = 0;
+        _settleT = 0;
+        _camY = 0;
+        _gate = 0;
+        _gridTopY = 1.7f;
         _aperture = _apA;
     }
 
@@ -175,6 +186,10 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         public float BloomStrength;
         public float BloomThreshold;
         public float Time;
+        public float CamY;
+        public float Gate;
+        public float GateHalfW;
+        public float Pad0;
     }
 
     public void Initialize(GpuContext ctx)
@@ -323,7 +338,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         UpdateConstants(ctx, (float)frame.TotalSeconds);
 
         if (_diagPath != null && (++_diagFrame % 30 == 0))
-            File.AppendAllText(_diagPath, $"f={_diagFrame} phase={_phase} rel={_released} ke={MeanKineticEnergy():0.00000} slots=[{SlotHistogram()}]\n");
+            File.AppendAllText(_diagPath, $"f={_diagFrame} stage={_stage} rel={_released} camY={_camY:0.00} gate={_gate:0.00} ke={MeanKineticEnergy():0.00000} below={FractionBelow(-1f):0.00} slots=[{SlotHistogram()}]\n");
 
         ID3D11Buffer* cb = _cb.Handle;
         _context.VSSetConstantBuffers(0, 1, &cb);
@@ -358,8 +373,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     // ---- Granular DEM ----
     private void Simulate(float dt)
     {
-        // Pour a stream of grains.
-        if (_phase == 0 && _released < MaxGrains)
+        _gridTopY = _camY + 1.7f;
+
+        // Initial pour — fills the first chamber. Thereafter the sand is conserved and
+        // simply hands off from one chamber to the next under gravity.
+        if (_stage == 0 && _released < MaxGrains)
         {
             int batch = Math.Min(2, MaxGrains - _released);
             for (int n = 0; n < batch; n++)
@@ -376,44 +394,56 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         }
 
         int count = _released;
-        if (count == 0) return;
-
-        float sub = dt / Substeps;
-        float dragF = Math.Max(0f, 1f - Drag * sub);
-        for (int s = 0; s < Substeps; s++)
+        if (count > 0)
         {
-            BuildGrid(count);
-            ComputeForces(count);
-            Parallel.For(0, count, i =>
+            float sub = dt / Substeps;
+            float dragF = Math.Max(0f, 1f - Drag * sub);
+            for (int s = 0; s < Substeps; s++)
             {
-                if (_active[i] == 0) return;
-                _vx[i] = (_vx[i] + _ax[i] * sub) * dragF;
-                _vy[i] = (_vy[i] + _ay[i] * sub) * dragF;
-                _px[i] += _vx[i] * sub;
-                _py[i] += _vy[i] * sub;
-            });
+                BuildGrid(count);
+                ComputeForces(count);
+                Parallel.For(0, count, i =>
+                {
+                    if (_active[i] == 0) return;
+                    _vx[i] = (_vx[i] + _ax[i] * sub) * dragF;
+                    _vy[i] = (_vy[i] + _ay[i] * sub) * dragF;
+                    _px[i] += _vx[i] * sub;
+                    _py[i] += _vy[i] * sub;
+                });
+            }
         }
 
-        // Cycle: when the pile is at rest, lift it, fade the pins, and pour again.
-        if (_phase == 0 && _released >= MaxGrains && MeanKineticEnergy() < 0.00035f)
+        // Stage machine: pour -> settle (bell forms) -> drain (gate opens, sand falls) -> rebase.
+        if (_stage == 0)
         {
-            _phase = 1; _restT = 0;
+            if (_released >= MaxGrains && MeanKineticEnergy() < 0.00035f)
+            { _stage = 1; _settleT = 0; }
         }
-        else if (_phase == 1)
+        else if (_stage == 1)
         {
-            _restT += dt;
-            _pinFade = Math.Min(1f, _pinFade + dt * 1.5f);
-            if (_restT > 2.0f) { _phase = 2; _panT = 0; }
+            _settleT += dt;
+            if (_settleT > 1.4f && MeanKineticEnergy() < 0.00050f)
+                _stage = 2;
         }
-        else if (_phase == 2)
+        else if (_stage == 2)
         {
-            _panT += dt;
-            float rise = 0.9f * dt;
-            for (int i = 0; i < count; i++) if (_active[i] != 0) _py[i] += rise;
-            _pinFade = Math.Max(0f, _pinFade - dt * 1.2f);
-            if (_panT > 2.6f) _needRestart = true;
+            _gate = Math.Min(1f, _gate + dt * 0.7f);
+            if (FractionBelow(-1f) > 0.95f)
+            {
+                // The sand has handed off. Rebase world so the new chamber is centred at 0
+                // (this shift is invisible: chambers tile with period 2 and the camera shifts too).
+                for (int i = 0; i < count; i++) if (_active[i] != 0) _py[i] += 2f;
+                _camY += 2f;
+                _gate = 0f;
+                _stage = 1;
+                _settleT = 0;
+            }
         }
-        if (_phase == 0) _pinFade = Math.Min(1f, _pinFade + dt * 1.5f);
+
+        // Camera eases toward the current chamber (0) while settling, or toward the next
+        // chamber (-2) while draining — a hold-then-descend rhythm.
+        float target = _stage == 2 ? -2f : 0f;
+        _camY += (target - _camY) * MathF.Min(1f, dt * 1.2f);
     }
 
     private void BuildGrid(int count)
@@ -428,14 +458,19 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         }
     }
 
-    private static int CellOf(float x, float y)
+    private int CellX(float x)
     {
-        int cx = (int)((x + 1f) / CellSize);
-        int cy = (int)((y + 1f) / CellSize);
-        if (cx < 0) cx = 0; else if (cx >= GridCols) cx = GridCols - 1;
-        if (cy < 0) cy = 0; else if (cy >= GridCols) cy = GridCols - 1;
-        return cy * GridCols + cx;
+        int c = (int)((x + 1f) / CellSize);
+        return c < 0 ? 0 : (c >= GridCols ? GridCols - 1 : c);
     }
+
+    private int CellY(float y)
+    {
+        int c = (int)((_gridTopY - y) / CellSize);
+        return c < 0 ? 0 : (c >= GridRows ? GridRows - 1 : c);
+    }
+
+    private int CellOf(float x, float y) => CellY(y) * GridCols + CellX(x);
 
     private void ComputeForces(int count)
     {
@@ -445,11 +480,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             float xi = _px[i], yi = _py[i], vxi = _vx[i], vyi = _vy[i];
             float fx = 0f, fy = -Gravity;
 
-            int cx = (int)((xi + 1f) / CellSize);
-            int cy = (int)((yi + 1f) / CellSize);
+            int cx = CellX(xi);
+            int cy = CellY(yi);
             for (int oy = -1; oy <= 1; oy++)
             {
-                int ny = cy + oy; if (ny < 0 || ny >= GridCols) continue;
+                int ny = cy + oy; if (ny < 0 || ny >= GridRows) continue;
                 for (int ox = -1; ox <= 1; ox++)
                 {
                     int nx = cx + ox; if (nx < 0 || nx >= GridCols) continue;
@@ -480,17 +515,52 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 }
             }
 
-            // Pins (soft-sphere against the SDF of the nearest few pins).
-            if (_pinsOn)
-                CollidePins(xi, yi, vxi, vyi, ref fx, ref fy);
+            // Chamber-local vertical coordinate (chambers are stacked with period 2 in world y).
+            float chOff = MathF.Round(yi * 0.5f) * 2f;
+            float ly = yi - chOff;
+            bool current = MathF.Abs(chOff) < 0.001f;
 
-            // Walls and floor.
+            // Pins (soft-sphere against the SDF of the nearest few pins), evaluated in local y.
+            if (_pinsOn)
+                CollidePins(xi, ly, vxi, vyi, ref fx, ref fy);
+
+            // Walls (world-invariant in x).
             if (xi > _wall - R) { float ov = xi - (_wall - R); fx += -Kn * ov - Cn * vxi; fy -= Mu * Kn * ov * MathF.Sign(vyi); }
             if (xi < -_wall + R) { float ov = (-_wall + R) - xi; fx += Kn * ov - Cn * vxi; fy -= Mu * Kn * ov * MathF.Sign(vyi); }
-            if (yi < FloorY + R) { float ov = (FloorY + R) - yi; fy += Kn * ov - Cn * vyi; fx -= MathF.Min(Mu * Kn * ov, Ct * MathF.Abs(vxi)) * MathF.Sign(vxi); }
 
-            // Collection-slot dividers (only in the lower region).
-            if (yi < DivTopY)
+            // Floor: a hopper that funnels to a central drain while the chamber empties.
+            // Flat and solid when the gate is shut (holds the bell); a V-funnel + hole when open.
+            {
+                float ap = current ? _gate * GateHalf : 0f;
+                float slope = current ? _gate * FunnelSlope : 0f;
+                float axf = MathF.Abs(xi);
+                if (axf >= ap)
+                {
+                    float surf = FloorY + slope * (axf - ap);
+                    if (ly < surf + R)
+                    {
+                        float nlen = MathF.Sqrt(slope * slope + 1f);
+                        float nX = -MathF.Sign(xi) * slope / nlen;
+                        float nY = 1f / nlen;
+                        float ov = (surf + R) - ly;
+                        float vn = vxi * nX + vyi * nY;
+                        float fn = Kn * ov - Cn * vn;
+                        if (fn < 0f) fn = 0f;
+                        fx += fn * nX; fy += fn * nY;
+                        float vtx = vxi - vn * nX, vty = vyi - vn * nY;
+                        float vtm = MathF.Sqrt(vtx * vtx + vty * vty);
+                        if (vtm > 1e-6f)
+                        {
+                            float ft = MathF.Min(Mu * fn, Ct * vtm) / vtm;
+                            fx -= ft * vtx; fy -= ft * vty;
+                        }
+                    }
+                }
+            }
+
+            // Collection-slot dividers (retract as the gate opens so the bell can drain).
+            float divScale = current ? (1f - _gate) : 1f;
+            if (divScale > 0.001f && ly < DivTopY)
             {
                 float dvx = DivOff + MathF.Round((xi - DivOff) / BinW) * BinW;
                 float dd = xi - dvx;
@@ -499,8 +569,8 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 {
                     float s = dd >= 0f ? 1f : -1f;
                     float ov = (R + DivHalf) - adx;
-                    fx += s * Kn * ov - Cn * vxi;
-                    fy -= MathF.Min(Mu * Kn * ov, Ct * MathF.Abs(vyi)) * MathF.Sign(vyi);
+                    fx += (s * Kn * ov - Cn * vxi) * divScale;
+                    fy -= MathF.Min(Mu * Kn * ov, Ct * MathF.Abs(vyi)) * MathF.Sign(vyi) * divScale;
                 }
             }
 
@@ -566,6 +636,18 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         return n > 0 ? (float)(sum / n) : 0f;
     }
 
+    private float FractionBelow(float y)
+    {
+        int below = 0, tot = 0;
+        for (int i = 0; i < _released; i++)
+        {
+            if (_active[i] == 0) continue;
+            tot++;
+            if (_py[i] < y) below++;
+        }
+        return tot > 0 ? (float)below / tot : 0f;
+    }
+
     private string SlotHistogram()
     {
         int[] h = new int[17];
@@ -594,7 +676,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         {
             int o = i * 4;
             _gpu[o] = _px[i];
-            _gpu[o + 1] = _py[i];
+            _gpu[o + 1] = _py[i] - _camY;
             _gpu[o + 2] = _shade[i];
             _gpu[o + 3] = _active[i] != 0 ? 1f : 0f;
         }
@@ -623,6 +705,10 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             BloomStrength = 0.7f,
             BloomThreshold = 0.6f,
             Time = t,
+            CamY = _camY,
+            Gate = _gate,
+            GateHalfW = GateHalf,
+            Pad0 = 0f,
         };
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_cb.Handle, 0, Map.WriteDiscard, 0, ref mapped));
@@ -715,6 +801,10 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             float BloomStrength;
             float BloomThreshold;
             float Time;
+            float CamY;
+            float Gate;
+            float GateHalfW;
+            float Pad0;
         };
 
         Buffer<float4> Grains : register(t3);
@@ -791,13 +881,20 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         {
             float2 b = clipToBoard(i.uv);
             if (abs(b.x) > 1.0 || abs(b.y) > 1.0) return float4(0.008, 0.008, 0.012, 1.0);
-            float3 col = lerp(float3(0.055, 0.055, 0.075), float3(0.015, 0.015, 0.025), saturate((b.y + 1.0) * 0.5));
+
+            // Chambers tile with period 2 in world y; the camera scrolls through them.
+            float worldY = b.y + CamY;
+            float chCenter = 2.0 * round(worldY * 0.5);
+            float ly = worldY - chCenter;
+            bool draining = abs(chCenter) < 0.001;   // the current chamber (world-centred at 0)
+
+            float3 col = lerp(float3(0.055, 0.055, 0.075), float3(0.015, 0.015, 0.025), saturate((ly + 1.0) * 0.5));
 
             float wd = abs(abs(b.x) - WallX);
-            if (b.y > FloorY) col = lerp(col, float3(0.16, 0.15, 0.13), smoothstep(0.008, 0.0, wd) * 0.6);
+            if (ly > FloorY) col = lerp(col, float3(0.16, 0.15, 0.13), smoothstep(0.008, 0.0, wd) * 0.6);
 
             float pinR = 0.018;
-            float ry = (PinTopY - b.y) / RowDy;
+            float ry = (PinTopY - ly) / RowDy;
             int r = (int)round(ry);
             if (PinFade > 0.001 && r >= 0 && r < (int)PinRows)
             {
@@ -806,19 +903,30 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 float step2 = 2.0 * StepX;
                 float cf = round((b.x - off) / step2);
                 float pinX = cf * step2 + off;
-                float2 d = b - float2(pinX, pinY);
+                float2 d = float2(b.x - pinX, ly - pinY);
                 float sd = shapeSDF(d, PinShape, pinR);
                 float m = smoothstep(0.004, -0.002, sd) * PinFade;
                 col = lerp(col, float3(0.34, 0.32, 0.30), m);
                 col += float3(0.25, 0.25, 0.28) * smoothstep(0.005, 0.0, abs(sd)) * PinFade * 0.35;
             }
-            col = lerp(col, float3(0.12, 0.11, 0.10), smoothstep(0.006, 0.0, abs(b.y - FloorY)) * 0.6);
-            // Collection-slot dividers.
-            if (b.y < 0.19 && b.y > FloorY)
+
+            // Floor: a hopper funnel that guides sand to the central drain while emptying.
+            float ap = draining ? Gate * GateHalfW : 0.0;
+            float slope = draining ? Gate * 1.2 : 0.0;
+            float axf = abs(b.x);
+            if (axf >= ap)
+            {
+                float surf = FloorY + slope * (axf - ap);
+                col = lerp(col, float3(0.12, 0.11, 0.10), smoothstep(0.006, 0.0, abs(ly - surf)) * 0.6);
+            }
+
+            // Collection-slot dividers (retract as the gate opens).
+            float divS = draining ? (1.0 - Gate) : 1.0;
+            if (divS > 0.001 && ly < 0.19 && ly > FloorY)
             {
                 float dvx = 0.055 + round((b.x - 0.055) / 0.11) * 0.11;
                 float dl = smoothstep(0.007, 0.003, abs(b.x - dvx));
-                col = lerp(col, float3(0.13, 0.12, 0.11), dl * 0.7);
+                col = lerp(col, float3(0.13, 0.12, 0.11), dl * 0.7 * divS);
             }
             return float4(col, 1.0);
         }
