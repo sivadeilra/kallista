@@ -85,8 +85,8 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private int _typeCur;        // chamber type at world 0 (current)
     private int _typeNext;       // chamber type at world -2 (next, filling)
     private int _colored;        // 1 if grains currently carry colour
-    private int _seqIdx;         // position in the director's sequence
-    private static readonly int[] Sequence = { 0, 6, 2, 4, 5, 0, 3, 1 };  // Pins, Avalanche, Colour, Wind, Vortex, Pins, Bleach, Hourglass
+    private int _sinceColor;     // chambers since colouring (forces a bleach after a few)
+    private static readonly int[] PlainTypes = { 0, 1, 4, 5, 6 };  // Pins, Hourglass, Wind, Vortex, Avalanche
     private float _settleT;
     private float _camY;         // world Y shown at board-space centre
     private float _gate;         // 0..1 openness of the current chamber's floor
@@ -188,10 +188,10 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         Array.Clear(_colorTag);
         _released = 0;
         _stage = 0;
-        _typeCur = Sequence[0];
-        _seqIdx = 1;
-        _typeNext = Sequence[1];
         _colored = 0;
+        _sinceColor = 0;
+        _typeCur = 0;
+        _typeNext = NextChamberType();
         _settleT = 0;
         _camY = 0;
         _gate = 0;
@@ -856,14 +856,29 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
 
     private int NextChamberType()
     {
-        // Director: a curated cycle that sets up colour, shows it off through Pins/Hourglass,
-        // then pays it off with a bleach. (A weighted-random grammar can replace this later.)
-        _seqIdx = (_seqIdx + 1) % Sequence.Length;
-        int pick = Sequence[_seqIdx];
-        if (pick == 2) _colored = 1;
-        else if (pick == 3) _colored = 0;
+        // Weighted grammar: mostly plain chambers; occasionally set up colour, and always
+        // pay it off with a bleach within a few chambers. Avoid immediate repeats.
+        double r = _rng.NextDouble();
+        int pick;
+        if (_colored == 0)
+        {
+            pick = r < 0.25 ? 2 : RandomPlain();                        // 25% start colour
+        }
+        else
+        {
+            _sinceColor++;
+            // Always show the colour for at least one chamber; force a bleach after a few.
+            pick = (_sinceColor >= 3 || (_sinceColor >= 2 && r < 0.4)) ? 3 : RandomPlain();
+        }
+        int guard = 0;
+        while (pick != 2 && pick != 3 && pick == _typeCur && guard++ < 5)
+            pick = RandomPlain();
+        if (pick == 2) { _colored = 1; _sinceColor = 0; }
+        else if (pick == 3) { _colored = 0; _sinceColor = 0; }
         return pick;
     }
+
+    private int RandomPlain() => PlainTypes[_rng.Next(PlainTypes.Length)];
 
     private string SlotHistogram()
     {

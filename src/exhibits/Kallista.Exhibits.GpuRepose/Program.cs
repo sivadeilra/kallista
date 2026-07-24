@@ -55,7 +55,7 @@ static class Program
             File.AppendAllText(log, $"[{DateTime.Now:HH:mm:ss}] begin repose {board}\n");
             host.ScreenshotSaved += p => File.AppendAllText(log, $"  saved {Path.GetFileName(p)}\n");
 
-            long[] shots = { 3550, 3700, 3850, 4000, 4200 };
+            long[] shots = { 4000, 6000, 8000, 10000, 12000 };
             int nextShot = 0;
             host.FrameRendered += f =>
             {
