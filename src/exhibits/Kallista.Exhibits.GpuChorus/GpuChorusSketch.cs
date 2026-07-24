@@ -26,6 +26,7 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
 
     private static readonly string[] CouplingNames = { "Local", "Ring", "Wide" };
     private static readonly string[] ColorNames = { "Phase", "Ember", "Aurora", "Ink" };
+    private static readonly string[] SoundNames = { "Off", "On" };
 
     private int _couplingMode = 1;   // Ring by default (best for chimeras)
     private int _colorMode;
@@ -53,6 +54,7 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
     private ComPtr<ID3D11PixelShader> _stepPs;
     private ComPtr<ID3D11PixelShader> _seedPs;
     private ComPtr<ID3D11PixelShader> _colorizePs;
+    private ComPtr<ID3D11PixelShader> _reducePs;
     private ComPtr<ID3D11PixelShader> _brightPs;
     private ComPtr<ID3D11PixelShader> _blurHPs;
     private ComPtr<ID3D11PixelShader> _blurVPs;
@@ -84,10 +86,29 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
     private int _texWidth;
     private int _texHeight;
 
+    // ---- Order-parameter readback (drives the audio voice) ----
+    private const int ReduceSize = 64;   // field is averaged to 64x64, then to a scalar on the CPU
+    private ComPtr<ID3D11Texture2D> _reduceTex;
+    private ComPtr<ID3D11RenderTargetView> _reduceRtv;
+    private ComPtr<ID3D11ShaderResourceView> _reduceSrv;
+    private ComPtr<ID3D11Texture2D> _reduceStaging;
+
+    private ChorusAudio? _audio;
+    private bool _soundOn;
+    private float _level = 0.4f;
+    private double _psiPrev;
+    private bool _havePsi;
+
+    // Telemetry tap: set KALLISTA_AUDIO_LOG=<path> to log the control signals every few frames.
+    private string? _telemetryPath;
+    private bool _telemetryOn;
+    private long _frameCounter;
+
     public IReadOnlyList<SketchOption> Options => new[]
     {
         new SketchOption { Name = "Coupling", Choices = CouplingNames, DefaultIndex = 1, OnSelected = i => { _couplingMode = i; RequestReseed(); } },
         new SketchOption { Name = "Color", Choices = ColorNames, DefaultIndex = 0, OnSelected = i => _colorMode = i },
+        new SketchOption { Name = "Sound", Choices = SoundNames, DefaultIndex = 0, OnSelected = SetSound },
     };
 
     public IReadOnlyList<SketchSlider> Sliders => new[]
@@ -98,7 +119,18 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
         new SketchSlider { Name = "Step", Min = 0.02, Max = 0.30, Default = 0.12, Format = "0.000", OnChanged = v => _dt = (float)v },
         new SketchSlider { Name = "Speed", Min = 1, Max = 5, Default = 1, Steps = 4, Format = "0", OnChanged = v => _speed = (int)v },
         new SketchSlider { Name = "Exposure", Min = 0.4, Max = 3, Default = 1.25, Format = "0.00", OnChanged = v => _exposure = (float)v },
+        new SketchSlider { Name = "Volume", Min = 0.0, Max = 1.0, Default = 0.4, Format = "0.00", OnChanged = v => _level = (float)v },
     };
+
+    private void SetSound(int i)
+    {
+        _soundOn = i == 1;
+        if (_soundOn && _audio == null)
+        {
+            _audio = new ChorusAudio();
+            _audio.Start();
+        }
+    }
 
     private void RequestReseed()
     {
@@ -142,6 +174,9 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
         CreateConstantBuffer();
         CreateStates();
         CreateSizedResources(ctx);
+        CreateReduceResources();
+        _telemetryPath = Environment.GetEnvironmentVariable("KALLISTA_AUDIO_LOG");
+        _telemetryOn = !string.IsNullOrEmpty(_telemetryPath);
         _needReseed = true;
     }
 
@@ -151,6 +186,7 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
         byte[] stepPs = ctx.Compile(ShaderSource, "KuramotoPS", "ps_5_0");
         byte[] seedPs = ctx.Compile(ShaderSource, "SeedPS", "ps_5_0");
         byte[] colorizePs = ctx.Compile(ShaderSource, "ColorizePS", "ps_5_0");
+        byte[] reducePs = ctx.Compile(ShaderSource, "ReducePS", "ps_5_0");
         byte[] brightPs = ctx.Compile(ShaderSource, "BrightPS", "ps_5_0");
         byte[] blurHPs = ctx.Compile(ShaderSource, "BlurHPS", "ps_5_0");
         byte[] blurVPs = ctx.Compile(ShaderSource, "BlurVPS", "ps_5_0");
@@ -160,6 +196,7 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
         fixed (byte* p = stepPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)stepPs.Length, (ID3D11ClassLinkage*)null, _stepPs.GetAddressOf()));
         fixed (byte* p = seedPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)seedPs.Length, (ID3D11ClassLinkage*)null, _seedPs.GetAddressOf()));
         fixed (byte* p = colorizePs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)colorizePs.Length, (ID3D11ClassLinkage*)null, _colorizePs.GetAddressOf()));
+        fixed (byte* p = reducePs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)reducePs.Length, (ID3D11ClassLinkage*)null, _reducePs.GetAddressOf()));
         fixed (byte* p = brightPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)brightPs.Length, (ID3D11ClassLinkage*)null, _brightPs.GetAddressOf()));
         fixed (byte* p = blurHPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurHPs.Length, (ID3D11ClassLinkage*)null, _blurHPs.GetAddressOf()));
         fixed (byte* p = blurVPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurVPs.Length, (ID3D11ClassLinkage*)null, _blurVPs.GetAddressOf()));
@@ -229,6 +266,27 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
 
     public void Resize(GpuContext ctx) => CreateSizedResources(ctx);
 
+    // The reduction target (64x64) and a CPU-readable staging copy. Fixed size, made once.
+    private void CreateReduceResources()
+    {
+        _reduceTex = CreateTarget(ReduceSize, ReduceSize, Format.FormatR32G32Float, out _reduceRtv, out _reduceSrv);
+        ComPtr<ID3D11Texture2D> staging = default;
+        var desc = new Texture2DDesc
+        {
+            Width = ReduceSize,
+            Height = ReduceSize,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.FormatR32G32Float,
+            SampleDesc = new SampleDesc(1, 0),
+            Usage = Usage.Staging,
+            BindFlags = 0,
+            CPUAccessFlags = (uint)CpuAccessFlag.Read,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateTexture2D(&desc, (SubresourceData*)null, staging.GetAddressOf()));
+        _reduceStaging = staging;
+    }
+
     private void CreateSizedResources(GpuContext ctx)
     {
         DisposeTarget(ref _screenTex, ref _screenRtv, ref _screenSrv);
@@ -291,7 +349,71 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
         Bloom();
         SetViewport(_texWidth, _texHeight);
         Composite(ctx);
+
+        // Read the global order parameter and drive the voice (only when it is needed).
+        _frameCounter++;
+        if (_soundOn || _telemetryOn)
+            ReadOrderParameterAndDriveAudio(frame);
     }
+
+    // Reduce the phase field to the global Kuramoto order parameter (r, psi) and push it to
+    // the audio voice. The reduction runs on the GPU (64x64), then a tiny staging readback
+    // averages to a scalar on the CPU -- the same order parameter the visual expresses.
+    private void ReadOrderParameterAndDriveAudio(FrameInfo frame)
+    {
+        SetViewport(ReduceSize, ReduceSize);
+        ID3D11RenderTargetView* rtv = _reduceRtv.Handle;
+        _context.OMSetRenderTargets(1, &rtv, (ID3D11DepthStencilView*)null);
+        _context.PSSetShader(_reducePs, (ID3D11ClassInstance**)null, 0);
+        ID3D11ShaderResourceView* src = _readIsA ? _stateSrvA.Handle : _stateSrvB.Handle;
+        _context.PSSetShaderResources(0, 1, &src);
+        _context.Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrv = null;
+        _context.PSSetShaderResources(0, 1, &nullSrv);
+
+        _context.CopyResource((ID3D11Resource*)_reduceStaging.Handle, (ID3D11Resource*)_reduceTex.Handle);
+
+        MappedSubresource mapped = default;
+        if (HResultOk(_context.Map((ID3D11Resource*)_reduceStaging.Handle, 0, Map.Read, 0, ref mapped)))
+        {
+            double sc = 0, ss = 0;
+            byte* basePtr = (byte*)mapped.PData;
+            for (int y = 0; y < ReduceSize; y++)
+            {
+                float* row = (float*)(basePtr + (nuint)y * mapped.RowPitch);
+                for (int x = 0; x < ReduceSize; x++)
+                {
+                    sc += row[x * 2];
+                    ss += row[x * 2 + 1];
+                }
+            }
+            _context.Unmap((ID3D11Resource*)_reduceStaging.Handle, 0);
+
+            int n = ReduceSize * ReduceSize;
+            double meanC = sc / n, meanS = ss / n;
+            double r = Math.Sqrt(meanC * meanC + meanS * meanS);
+            double psi = Math.Atan2(meanS, meanC);
+
+            double dt = Math.Max(1e-4, frame.DeltaSeconds);
+            double omega = 0;
+            if (_havePsi)
+            {
+                double d = psi - _psiPrev;
+                while (d > Math.PI) d -= 2 * Math.PI;
+                while (d < -Math.PI) d += 2 * Math.PI;
+                omega = d / dt;
+            }
+            _psiPrev = psi;
+            _havePsi = true;
+
+            _audio?.SetControl((float)r, (float)omega, _soundOn, _level);
+
+            if (_telemetryOn && (_frameCounter % 6 == 0))
+                File.AppendAllText(_telemetryPath!, $"{_frameCounter},{frame.TotalSeconds:0.000},{r:0.0000},{psi:0.000},{omega:0.000}\n");
+        }
+    }
+
+    private static bool HResultOk(int hr) => hr >= 0;
 
     private void UpdateConstants(GpuContext ctx, float t)
     {
@@ -416,6 +538,9 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
 
     public void Dispose()
     {
+        _audio?.Dispose(); _audio = null;
+        _reduceStaging.Dispose();
+        DisposeTarget(ref _reduceTex, ref _reduceRtv, ref _reduceSrv);
         DisposeTarget(ref _bloomTexB, ref _bloomRtvB, ref _bloomSrvB);
         DisposeTarget(ref _bloomTexA, ref _bloomRtvA, ref _bloomSrvA);
         DisposeTarget(ref _screenTex, ref _screenRtv, ref _screenSrv);
@@ -424,7 +549,7 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
         _clampSampler.Dispose(); _wrapSampler.Dispose();
         _cb.Dispose();
         _tonemapPs.Dispose(); _blurVPs.Dispose(); _blurHPs.Dispose(); _brightPs.Dispose();
-        _colorizePs.Dispose(); _seedPs.Dispose(); _stepPs.Dispose(); _fullscreenVs.Dispose();
+        _reducePs.Dispose(); _colorizePs.Dispose(); _seedPs.Dispose(); _stepPs.Dispose(); _fullscreenVs.Dispose();
     }
 
     private const string ShaderSource = """
@@ -542,6 +667,24 @@ public sealed unsafe class GpuChorusSketch : IGpuSketch, IConfigurableSketch, IP
 
             thNew = frac(thNew / TAU) * TAU;   // wrap into [0, TAU)
             return float4(thNew, r, 0, 1);
+        }
+
+        // Reduction: average (cos theta, sin theta) over an 8x8 block of the field. Rendered
+        // into a 64x64 target; the CPU averages that to the global order parameter r*e^{i psi}.
+        float4 ReducePS(FSOut i) : SV_Target
+        {
+            int2 blk = int2(i.pos.xy) * 8;
+            float sc = 0.0, ss = 0.0;
+            [unroll] for (int dy = 0; dy < 8; dy++)
+            {
+                [unroll] for (int dx = 0; dx < 8; dx++)
+                {
+                    float th = Tex0.Load(int3(blk + int2(dx, dy), 0)).r;
+                    sc += cos(th);
+                    ss += sin(th);
+                }
+            }
+            return float4(sc / 64.0, ss / 64.0, 0.0, 1.0);
         }
 
         // World is a square field; letterbox it into a centred square of the window.
