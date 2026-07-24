@@ -19,18 +19,18 @@ namespace Kallista.Exhibits.GpuQuincunx;
 /// </summary>
 public sealed unsafe class GpuQuincunxSketch : IGpuSketch, IConfigurableSketch, IPointerSketch
 {
-    private const int MaxGrains = 4000;
+    private const int MaxGrains = 3200;
     private const int Rows = 16;
     private const int Bins = Rows + 1;         // 17 possible final columns
     private const float StepX = 0.05f;         // half-step per row
     private const float BinSpacing = 2f * StepX;
-    private const float PinTopY = 0.66f;
-    private const float RowDy = 0.06f;
-    private const float FloorY = -0.90f;
-    private const float SourceY = 0.92f;
-    private const float SettleSpacing = 0.012f;
+    private const float PinTopY = 0.82f;
+    private const float RowDy = 0.044f;
+    private const float FloorY = -0.92f;
+    private const float SourceY = 0.95f;
+    private const float SettleSpacing = 0.010f;
     private const int PerRow = 8;              // settled grains across a bin's width
-    private const float GrainRadius = 0.008f;
+    private const float GrainRadius = 0.006f;
 
     public string Title => "Kallista · Quincunx";
 
