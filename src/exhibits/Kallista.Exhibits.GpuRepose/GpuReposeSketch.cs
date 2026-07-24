@@ -22,11 +22,12 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
 {
     private const int MaxGrains = 6000;
     private const float R = 0.008f;            // grain radius
-    private const int Substeps = 8;
+    private const int Substeps = 10;
+    private const float MaxSpeed = 2.5f;       // terminal-velocity clamp (keeps steep-wall contacts stable)
 
     // Contact model.
     private const float Kn = 1600f;            // normal stiffness
-    private const float Cn = 9f;               // normal damping
+    private const float Cn = 34f;              // normal damping (inelastic, e~0.25 -- real sand, not bouncy)
     private const float Mu = 0.28f;            // friction coefficient
     private const float Ct = 14f;              // tangential viscosity
     private const float Gravity = 1.9f;
@@ -80,11 +81,16 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     // 2 drain (the floor gate opens and the bell pours into the chamber below).
     private int _released;
     private int _stage;
+    private int _typeCur;        // chamber type at world 0 (current)
+    private int _typeNext;       // chamber type at world -2 (next, filling)
     private float _settleT;
     private float _camY;         // world Y shown at board-space centre
     private float _gate;         // 0..1 openness of the current chamber's floor
     private const float GateHalf = 0.16f;   // half-width of the drain aperture when fully open
     private const float FunnelSlope = 1.2f; // draining floor becomes a V that funnels to the drain
+    private const float NeckHalf = 0.11f;   // hourglass shelf hole half-width
+    private const float NeckY = 0.30f;      // shelf sits above centre; the lower bulb holds the packet
+    private const float ShelfSlope = 0.4f;  // gentle funnel on the shelf (drains to the hole, no fling)
     private float _pinFade = 1f;
 
     private int _boardMode;
@@ -162,6 +168,8 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         Array.Clear(_active);
         _released = 0;
         _stage = 0;
+        _typeCur = 0;
+        _typeNext = 1;
         _settleT = 0;
         _camY = 0;
         _gate = 0;
@@ -189,7 +197,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         public float CamY;
         public float Gate;
         public float GateHalfW;
+        public uint TypeCur;
+        public uint TypeNext;
         public float Pad0;
+        public float Pad1;
+        public float Pad2;
     }
 
     public void Initialize(GpuContext ctx)
@@ -405,10 +417,13 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 Parallel.For(0, count, i =>
                 {
                     if (_active[i] == 0) return;
-                    _vx[i] = (_vx[i] + _ax[i] * sub) * dragF;
-                    _vy[i] = (_vy[i] + _ay[i] * sub) * dragF;
-                    _px[i] += _vx[i] * sub;
-                    _py[i] += _vy[i] * sub;
+                    float vx = (_vx[i] + _ax[i] * sub) * dragF;
+                    float vy = (_vy[i] + _ay[i] * sub) * dragF;
+                    float sp2 = vx * vx + vy * vy;
+                    if (sp2 > MaxSpeed * MaxSpeed) { float sc = MaxSpeed / MathF.Sqrt(sp2); vx *= sc; vy *= sc; }
+                    _vx[i] = vx; _vy[i] = vy;
+                    _px[i] += vx * sub;
+                    _py[i] += vy * sub;
                 });
             }
         }
@@ -416,13 +431,13 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         // Stage machine: pour -> settle (bell forms) -> drain (gate opens, sand falls) -> rebase.
         if (_stage == 0)
         {
-            if (_released >= MaxGrains && MeanKineticEnergy() < 0.00035f)
+            if (_released >= MaxGrains && MeanKineticEnergy() < 0.006f)
             { _stage = 1; _settleT = 0; }
         }
         else if (_stage == 1)
         {
             _settleT += dt;
-            if (_settleT > 1.4f && MeanKineticEnergy() < 0.00050f)
+            if (_settleT > 1.6f && MeanKineticEnergy() < 0.02f)
                 _stage = 2;
         }
         else if (_stage == 2)
@@ -437,6 +452,8 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 _gate = 0f;
                 _stage = 1;
                 _settleT = 0;
+                _typeCur = _typeNext;
+                _typeNext = NextChamberType();
             }
         }
 
@@ -515,21 +532,26 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 }
             }
 
-            // Chamber-local vertical coordinate (chambers are stacked with period 2 in world y).
+            // Chamber-local vertical coordinate (chambers stack with period 2 in world y).
             float chOff = MathF.Round(yi * 0.5f) * 2f;
             float ly = yi - chOff;
             bool current = MathF.Abs(chOff) < 0.001f;
+            bool above = chOff > 0.001f;
+            int ctype = current ? _typeCur : (above ? -1 : _typeNext);
 
-            // Pins (soft-sphere against the SDF of the nearest few pins), evaluated in local y.
-            if (_pinsOn)
+            // Chamber furniture by type.
+            if (ctype == 0)
                 CollidePins(xi, ly, vxi, vyi, ref fx, ref fy);
+            else if (ctype == 1)
+                CollideHourglass(xi, ly, vxi, vyi, ref fx, ref fy);
 
-            // Walls (world-invariant in x).
+            // Outer walls (world-invariant in x).
             if (xi > _wall - R) { float ov = xi - (_wall - R); fx += -Kn * ov - Cn * vxi; fy -= Mu * Kn * ov * MathF.Sign(vyi); }
             if (xi < -_wall + R) { float ov = (-_wall + R) - xi; fx += Kn * ov - Cn * vxi; fy -= Mu * Kn * ov * MathF.Sign(vyi); }
 
-            // Floor: a hopper that funnels to a central drain while the chamber empties.
-            // Flat and solid when the gate is shut (holds the bell); a V-funnel + hole when open.
+            // Floor drain: current & below chambers have a floor; chambers above are open so
+            // any stragglers simply fall back down into the current chamber.
+            if (!above)
             {
                 float ap = current ? _gate * GateHalf : 0f;
                 float slope = current ? _gate * FunnelSlope : 0f;
@@ -558,19 +580,22 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 }
             }
 
-            // Collection-slot dividers (retract as the gate opens so the bell can drain).
-            float divScale = current ? (1f - _gate) : 1f;
-            if (divScale > 0.001f && ly < DivTopY)
+            // Collection-slot dividers (Pins chambers only; retract as the gate opens).
+            if (ctype == 0)
             {
-                float dvx = DivOff + MathF.Round((xi - DivOff) / BinW) * BinW;
-                float dd = xi - dvx;
-                float adx = MathF.Abs(dd);
-                if (adx < R + DivHalf)
+                float divScale = current ? (1f - _gate) : 1f;
+                if (divScale > 0.001f && ly < DivTopY)
                 {
-                    float s = dd >= 0f ? 1f : -1f;
-                    float ov = (R + DivHalf) - adx;
-                    fx += (s * Kn * ov - Cn * vxi) * divScale;
-                    fy -= MathF.Min(Mu * Kn * ov, Ct * MathF.Abs(vyi)) * MathF.Sign(vyi) * divScale;
+                    float dvx = DivOff + MathF.Round((xi - DivOff) / BinW) * BinW;
+                    float dd = xi - dvx;
+                    float adx = MathF.Abs(dd);
+                    if (adx < R + DivHalf)
+                    {
+                        float s = dd >= 0f ? 1f : -1f;
+                        float ov = (R + DivHalf) - adx;
+                        fx += (s * Kn * ov - Cn * vxi) * divScale;
+                        fy -= MathF.Min(Mu * Kn * ov, Ct * MathF.Abs(vyi)) * MathF.Sign(vyi) * divScale;
+                    }
                 }
             }
 
@@ -617,6 +642,29 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         }
     }
 
+    private void CollideHourglass(float xi, float ly, float vxi, float vyi, ref float fx, ref float fy)
+    {
+        // A shelf with a central hole at ly = NeckY: sand piles on the shelf and meters through
+        // the hole into the lower bulb (Beverloo flow). The shelf is a gentle funnel (well below
+        // the fling threshold) so it drains fully; the lower bulb is the normal full-width chamber.
+        float axf = MathF.Abs(xi);
+        if (axf <= NeckHalf) return;                 // over the hole: fall straight through
+        float shelfY = NeckY + ShelfSlope * (axf - NeckHalf);
+        if (ly >= shelfY + R) return;                // above the shelf surface: no contact yet
+        if (ly < shelfY - 0.12f) return;             // well below the shelf: that's lower-bulb sand
+        float ov = (shelfY + R) - ly;
+        float nlen = MathF.Sqrt(ShelfSlope * ShelfSlope + 1f);
+        float nX = -MathF.Sign(xi) * ShelfSlope / nlen;
+        float nY = 1f / nlen;
+        float vn = vxi * nX + vyi * nY;
+        float fn = Kn * ov - Cn * vn;
+        if (fn < 0f) fn = 0f;
+        fx += fn * nX; fy += fn * nY;
+        float vtx = vxi - vn * nX, vty = vyi - vn * nY;
+        float vtm = MathF.Sqrt(vtx * vtx + vty * vty);
+        if (vtm > 1e-6f) { float ft = MathF.Min(Mu * fn, Ct * vtm) / vtm; fx -= ft * vtx; fy -= ft * vty; }
+    }
+
     private static float ShapeSdf(float dx, float dy, int shape, float r)
     {
         if (shape == 1) { float a = MathF.Atan2(dy, dx); float rr = r * (0.55f + 0.45f * MathF.Abs(MathF.Cos(2.5f * a))); return MathF.Sqrt(dx * dx + dy * dy) - rr; }
@@ -646,6 +694,12 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             if (_py[i] < y) below++;
         }
         return tot > 0 ? (float)below / tot : 0f;
+    }
+
+    private int NextChamberType()
+    {
+        // Phase 2 director: alternate Pins and Hourglass. A weighted grammar comes later.
+        return _typeCur == 0 ? 1 : 0;
     }
 
     private string SlotHistogram()
@@ -708,7 +762,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             CamY = _camY,
             Gate = _gate,
             GateHalfW = GateHalf,
+            TypeCur = (uint)_typeCur,
+            TypeNext = (uint)_typeNext,
             Pad0 = 0f,
+            Pad1 = 0f,
+            Pad2 = 0f,
         };
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_cb.Handle, 0, Map.WriteDiscard, 0, ref mapped));
@@ -804,7 +862,11 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             float CamY;
             float Gate;
             float GateHalfW;
+            uint TypeCur;
+            uint TypeNext;
             float Pad0;
+            float Pad1;
+            float Pad2;
         };
 
         Buffer<float4> Grains : register(t3);
@@ -887,27 +949,44 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             float chCenter = 2.0 * round(worldY * 0.5);
             float ly = worldY - chCenter;
             bool draining = abs(chCenter) < 0.001;   // the current chamber (world-centred at 0)
+            uint type = (abs(chCenter) < 0.001) ? TypeCur : (chCenter < 0.0 ? TypeNext : TypeCur);
 
             float3 col = lerp(float3(0.055, 0.055, 0.075), float3(0.015, 0.015, 0.025), saturate((ly + 1.0) * 0.5));
 
             float wd = abs(abs(b.x) - WallX);
             if (ly > FloorY) col = lerp(col, float3(0.16, 0.15, 0.13), smoothstep(0.008, 0.0, wd) * 0.6);
 
-            float pinR = 0.018;
-            float ry = (PinTopY - ly) / RowDy;
-            int r = (int)round(ry);
-            if (PinFade > 0.001 && r >= 0 && r < (int)PinRows)
+            // Pins chamber furniture.
+            if (type == 0)
             {
-                float pinY = PinTopY - r * RowDy;
-                float off = (r & 1) ? StepX : 0.0;
-                float step2 = 2.0 * StepX;
-                float cf = round((b.x - off) / step2);
-                float pinX = cf * step2 + off;
-                float2 d = float2(b.x - pinX, ly - pinY);
-                float sd = shapeSDF(d, PinShape, pinR);
-                float m = smoothstep(0.004, -0.002, sd) * PinFade;
-                col = lerp(col, float3(0.34, 0.32, 0.30), m);
-                col += float3(0.25, 0.25, 0.28) * smoothstep(0.005, 0.0, abs(sd)) * PinFade * 0.35;
+                float pinR = 0.018;
+                float ry = (PinTopY - ly) / RowDy;
+                int r = (int)round(ry);
+                if (PinFade > 0.001 && r >= 0 && r < (int)PinRows)
+                {
+                    float pinY = PinTopY - r * RowDy;
+                    float off = (r & 1) ? StepX : 0.0;
+                    float step2 = 2.0 * StepX;
+                    float cf = round((b.x - off) / step2);
+                    float pinX = cf * step2 + off;
+                    float2 d = float2(b.x - pinX, ly - pinY);
+                    float sd = shapeSDF(d, PinShape, pinR);
+                    float m = smoothstep(0.004, -0.002, sd) * PinFade;
+                    col = lerp(col, float3(0.34, 0.32, 0.30), m);
+                    col += float3(0.25, 0.25, 0.28) * smoothstep(0.005, 0.0, abs(sd)) * PinFade * 0.35;
+                }
+            }
+            // Hourglass chamber furniture (a shelf with a central hole above centre).
+            else if (type == 1)
+            {
+                float axf2 = abs(b.x);
+                if (axf2 > 0.11)
+                {
+                    float shelfY = 0.30 + 0.40 * (axf2 - 0.11);
+                    float edge = abs(ly - shelfY);
+                    col = lerp(col, float3(0.30, 0.30, 0.34), smoothstep(0.009, 0.0, edge) * 0.55);
+                    col += float3(0.22, 0.22, 0.26) * smoothstep(0.005, 0.0, edge) * 0.25;
+                }
             }
 
             // Floor: a hopper funnel that guides sand to the central drain while emptying.
@@ -920,9 +999,9 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                 col = lerp(col, float3(0.12, 0.11, 0.10), smoothstep(0.006, 0.0, abs(ly - surf)) * 0.6);
             }
 
-            // Collection-slot dividers (retract as the gate opens).
+            // Collection-slot dividers (Pins chambers only; retract as the gate opens).
             float divS = draining ? (1.0 - Gate) : 1.0;
-            if (divS > 0.001 && ly < 0.19 && ly > FloorY)
+            if (type == 0 && divS > 0.001 && ly < 0.19 && ly > FloorY)
             {
                 float dvx = 0.055 + round((b.x - 0.055) / 0.11) * 0.11;
                 float dl = smoothstep(0.007, 0.003, abs(b.x - dvx));
