@@ -22,6 +22,14 @@ const HOP_SIZE: usize = 1024;
 /// bass resolution for roughly half the window latency of the main FFT.
 const FAST_FFT_SIZE: usize = 2048;
 
+/// Long FFT for high-resolution low-frequency analysis. 16384 samples at 48 kHz is a ~341 ms
+/// window with ~2.9 Hz bins — sharp enough to separate bass harmonics on a log axis, at the
+/// cost of more latency (only used where the low end must be crisp, e.g. the fountain).
+pub const LOW_FFT_SIZE: usize = 16384;
+
+/// Only compute the long-FFT spectrum up to this frequency (the low end that needs sharpening).
+const LOW_CAP_HZ: f32 = 340.0;
+
 /// Band edges for the log-spaced timbral snapshot.
 const BAND_LO_HZ: f32 = 40.0;
 const BAND_HI_HZ: f32 = 8000.0;
@@ -48,6 +56,16 @@ pub struct Analyzer {
     fast_window: Vec<f32>,
     fast_buf: Vec<Complex<f32>>,
     fast_scratch: Vec<Complex<f32>>,
+    /// Long FFT for high-resolution low-frequency analysis (constant-Q-ish low end).
+    long_fft: Arc<dyn Fft<f32>>,
+    long_window: Vec<f32>,
+    long_buf: Vec<Complex<f32>>,
+    long_scratch: Vec<Complex<f32>>,
+    /// Published high-resolution magnitude spectrum for low bins (0..low_bins).
+    low_spectrum: Vec<f32>,
+    low_bins: usize,
+    /// Whether to compute the long-FFT low spectrum (only the fountain needs it).
+    enable_low: bool,
 }
 
 impl Analyzer {
@@ -73,6 +91,17 @@ impl Analyzer {
             })
             .collect();
 
+        let long_fft = planner.plan_fft_forward(LOW_FFT_SIZE);
+        let long_scratch_len = long_fft.get_inplace_scratch_len();
+        let long_window: Vec<f32> = (0..LOW_FFT_SIZE)
+            .map(|i| {
+                let t = i as f32 / (LOW_FFT_SIZE - 1) as f32;
+                0.5 * (1.0 - (2.0 * std::f32::consts::PI * t).cos())
+            })
+            .collect();
+        let low_bin_hz = sample_rate as f32 / LOW_FFT_SIZE as f32;
+        let low_bins = (((LOW_CAP_HZ / low_bin_hz).ceil() as usize) + 2).min(LOW_FFT_SIZE / 2 + 1);
+
         Analyzer {
             sample_rate: sample_rate as f32,
             window,
@@ -86,6 +115,13 @@ impl Analyzer {
             fast_window,
             fast_buf: vec![Complex::new(0.0, 0.0); FAST_FFT_SIZE],
             fast_scratch: vec![Complex::new(0.0, 0.0); fast_scratch_len],
+            long_fft,
+            long_window,
+            long_buf: vec![Complex::new(0.0, 0.0); LOW_FFT_SIZE],
+            long_scratch: vec![Complex::new(0.0, 0.0); long_scratch_len],
+            low_spectrum: vec![0.0; low_bins],
+            low_bins,
+            enable_low: false,
         }
     }
 
@@ -106,9 +142,11 @@ impl Analyzer {
         // Append to our sliding buffer. We maintain a buffer of at least FFT_SIZE samples.
         self.frame.extend_from_slice(&self.inbox);
 
-        // Only keep the latest FFT_SIZE + some margin.
-        if self.frame.len() > FFT_SIZE * 2 {
-            let drain = self.frame.len() - FFT_SIZE;
+        // Keep enough history for the largest window we run. When the long low-frequency FFT
+        // is enabled we must retain LOW_FFT_SIZE samples; otherwise FFT_SIZE is plenty.
+        let keep = if self.enable_low { LOW_FFT_SIZE + HOP_SIZE } else { FFT_SIZE };
+        if self.frame.len() > keep * 2 {
+            let drain = self.frame.len() - keep;
             self.frame.drain(..drain);
         }
 
@@ -167,6 +205,9 @@ impl Analyzer {
 
         // --- Low-latency band snapshot + dominant frequency (short window) ---
         let (bands, dominant_hz) = self.compute_bands();
+
+        // --- High-resolution low-frequency spectrum (long window, when enabled) ---
+        self.compute_low_spectrum();
 
         // Store previous magnitudes for next onset calc.
         self.prev_magnitudes.clear();
@@ -262,6 +303,36 @@ impl Analyzer {
         (bands, dominant_hz)
     }
 
+    /// Compute the high-resolution low-frequency magnitude spectrum from the long window.
+    /// Fills `self.low_spectrum` (raw magnitudes, bins 0..low_bins). No-op until enough
+    /// history has accumulated. Only runs when `enable_low` is set.
+    fn compute_low_spectrum(&mut self) {
+        if !self.enable_low || self.frame.len() < LOW_FFT_SIZE {
+            return;
+        }
+        let start = self.frame.len() - LOW_FFT_SIZE;
+        for (dst, (&s, &w)) in self
+            .long_buf
+            .iter_mut()
+            .zip(self.frame[start..].iter().zip(&self.long_window))
+        {
+            dst.re = s * w;
+            dst.im = 0.0;
+        }
+        self.long_fft
+            .process_with_scratch(&mut self.long_buf, &mut self.long_scratch);
+        for k in 0..self.low_bins {
+            let c = self.long_buf[k];
+            self.low_spectrum[k] = (c.re * c.re + c.im * c.im).sqrt();
+        }
+    }
+
+    /// The most recent high-resolution low-frequency magnitude spectrum (raw magnitudes).
+    /// Zeros until enough audio has accumulated. Bin width = sample_rate / LOW_FFT_SIZE.
+    pub fn low_spectrum(&self) -> &[f32] {
+        &self.low_spectrum
+    }
+
     /// Magnitude spectrum via a planned real-input FFT (rustfft).
     /// Returns FFT_SIZE/2+1 magnitude values.
     fn compute_magnitude_spectrum(&mut self, samples: &[f32]) -> Vec<f32> {
@@ -352,6 +423,37 @@ pub fn spawn_analysis_thread(
                 }
                 // Sleep briefly to yield CPU. With a real FFT this is cheap, so a
                 // short interval gives crisp time resolution (~500 frames/sec ceiling).
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })
+        .expect("Failed to spawn analysis thread")
+}
+
+/// Like [`spawn_analysis_thread`], but also publishes a high-resolution low-frequency spectrum
+/// (from a long FFT) into `low_spectrum_buf`. Used by exhibits that need a crisp low end.
+pub fn spawn_analysis_thread_with_low(
+    ring: Arc<RingBuffer>,
+    features: Arc<FeatureBuffer>,
+    spectrum_buf: Arc<std::sync::Mutex<Vec<f32>>>,
+    low_spectrum_buf: Arc<std::sync::Mutex<Vec<f32>>>,
+    sample_rate: u32,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("chelys-analysis".into())
+        .spawn(move || {
+            let mut analyzer = Analyzer::new(sample_rate);
+            analyzer.enable_low = true;
+            loop {
+                if let Some(magnitudes) = analyzer.process(&ring, &features) {
+                    if let Ok(mut buf) = spectrum_buf.lock() {
+                        buf.clear();
+                        buf.extend_from_slice(&magnitudes);
+                    }
+                    if let Ok(mut buf) = low_spectrum_buf.lock() {
+                        buf.clear();
+                        buf.extend_from_slice(analyzer.low_spectrum());
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         })

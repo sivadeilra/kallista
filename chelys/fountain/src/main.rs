@@ -58,6 +58,7 @@ struct App {
     ring: Arc<RingBuffer>,
     features: Arc<FeatureBuffer>,
     spectrum_buf: Arc<std::sync::Mutex<Vec<f32>>>,
+    low_spectrum_buf: Arc<std::sync::Mutex<Vec<f32>>>,
     _audio: Option<AudioCapture>,
     _file_audio: Option<FileAudio>,
     _analysis_thread: Option<std::thread::JoinHandle<()>>,
@@ -74,6 +75,7 @@ impl App {
             ring: Arc::new(RingBuffer::new(RING_CAPACITY)),
             features: Arc::new(FeatureBuffer::new()),
             spectrum_buf: Arc::new(std::sync::Mutex::new(Vec::new())),
+            low_spectrum_buf: Arc::new(std::sync::Mutex::new(Vec::new())),
             _audio: None,
             _file_audio: None,
             _analysis_thread: None,
@@ -114,10 +116,11 @@ impl ApplicationHandler for App {
             sr
         };
 
-        let analysis_handle = analysis::spawn_analysis_thread(
+        let analysis_handle = analysis::spawn_analysis_thread_with_low(
             Arc::clone(&self.ring),
             Arc::clone(&self.features),
             Arc::clone(&self.spectrum_buf),
+            Arc::clone(&self.low_spectrum_buf),
             sample_rate,
         );
 
@@ -158,7 +161,9 @@ impl ApplicationHandler for App {
                 }
                 let features = self.features.read();
                 let spectrum = self.spectrum_buf.lock().map(|s| s.clone()).unwrap_or_default();
+                let low_spectrum = self.low_spectrum_buf.lock().map(|s| s.clone()).unwrap_or_default();
                 if let (Some(gpu), Some(exhibit)) = (&self.gpu, &mut self.exhibit) {
+                    exhibit.set_low_spectrum(&low_spectrum);
                     exhibit.render(gpu, &features, &spectrum);
                 }
                 if let Some(window) = &self.window {
@@ -178,6 +183,11 @@ impl ApplicationHandler for App {
                         Key::Character("r") | Key::Character("R") => {
                             if let Some(ex) = &mut self.exhibit {
                                 ex.reset();
+                            }
+                        }
+                        Key::Character("c") | Key::Character("C") => {
+                            if let Some(ex) = &mut self.exhibit {
+                                ex.toggle_sharp();
                             }
                         }
                         _ => {}

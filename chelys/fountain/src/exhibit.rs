@@ -8,6 +8,7 @@
 
 use std::time::Instant;
 
+use chelys_core::analysis::LOW_FFT_SIZE;
 use chelys_core::bridge::AudioFeatures;
 use chelys_core::gpu::{Exhibit, GpuContext};
 
@@ -24,11 +25,37 @@ const LAUNCH: f32 = 0.6; // launch speed per sqrt(power); keeps leap height with
 const DRIFT: f32 = 0.25; // sideways nudge on wire contact
 const POWER_GAIN: f32 = 4.0;
 
+// Crossover for the sharp (long-FFT) low end: below CROSS_LO_HZ use the high-resolution
+// spectrum, above CROSS_HI_HZ use the responsive short spectrum, blend linearly between.
+const CROSS_LO_HZ: f32 = 200.0;
+const CROSS_HI_HZ: f32 = 300.0;
+
+/// Linear interpolation of a magnitude spectrum at a fractional bin index (0 outside range).
+fn lerp_bin(spectrum: &[f32], bin: f32) -> f32 {
+    if bin < 0.0 {
+        return 0.0;
+    }
+    let b0 = bin.floor() as usize;
+    let frac = bin - b0 as f32;
+    if b0 + 1 < spectrum.len() {
+        spectrum[b0] * (1.0 - frac) + spectrum[b0 + 1] * frac
+    } else if b0 < spectrum.len() {
+        spectrum[b0]
+    } else {
+        0.0
+    }
+}
+
 pub struct Fountain {
     sample_rate: f32,
     power: [f32; POWER_BINS], // smoothed per-x power
     last_frame: Instant,
     frame: u32,
+
+    /// When true, sharpen the low end with the long-FFT high-resolution spectrum.
+    sharp: bool,
+    /// Latest high-resolution low-frequency magnitude spectrum (from the long FFT).
+    low_spectrum: Vec<f32>,
 
     want_reset: bool,
     want_screenshot: bool,
@@ -68,6 +95,8 @@ impl Fountain {
             power: [0.0; POWER_BINS],
             last_frame: Instant::now(),
             frame: 0,
+            sharp: true,
+            low_spectrum: Vec::new(),
             want_reset: false,
             want_screenshot: false,
             shot_index: 0,
@@ -97,6 +126,21 @@ impl Fountain {
         );
     }
 
+    /// Store the latest high-resolution low-frequency spectrum (from the long FFT).
+    pub fn set_low_spectrum(&mut self, low: &[f32]) {
+        self.low_spectrum.clear();
+        self.low_spectrum.extend_from_slice(low);
+    }
+
+    /// Toggle the sharp (high-resolution) low end on/off for live A/B comparison.
+    pub fn toggle_sharp(&mut self) {
+        self.sharp = !self.sharp;
+        log::info!(
+            "sharp low end: {}",
+            if self.sharp { "ON (long FFT)" } else { "OFF (short FFT)" }
+        );
+    }
+
     /// Resample the FFT magnitude spectrum onto the log-frequency x axis, with light
     /// smoothing so the fountains don't flicker.
     fn update_power(&mut self, spectrum: &[f32], dt: f32) {
@@ -106,24 +150,37 @@ impl Fountain {
         let nbins = spectrum.len();
         let fft_size = ((nbins - 1) * 2) as f32;
         let bin_hz = self.sample_rate / fft_size;
+        let norm = 2.0 / nbins as f32;
+
+        // High-resolution low end (long FFT). Scaled to match the short spectrum's amplitude
+        // convention so the crossover blend is seamless.
+        let low = &self.low_spectrum;
+        let low_bin_hz = self.sample_rate / LOW_FFT_SIZE as f32;
+        let low_norm = 2.0 / (LOW_FFT_SIZE / 2 + 1) as f32;
+        let have_low = self.sharp && low.len() > 2;
+
         let ln_lo = F_LO.ln();
         let ln_hi = F_HI.ln();
         let k = 1.0 - (-dt / 0.04).exp();
         for i in 0..POWER_BINS {
             let t = i as f32 / (POWER_BINS - 1) as f32;
             let f = (ln_lo + t * (ln_hi - ln_lo)).exp();
-            let bin = f / bin_hz;
-            let b0 = bin.floor() as usize;
-            let frac = bin - b0 as f32;
-            let m = if b0 + 1 < nbins {
-                spectrum[b0] * (1.0 - frac) + spectrum[b0 + 1] * frac
-            } else if b0 < nbins {
-                spectrum[b0]
+
+            let m_main = lerp_bin(spectrum, f / bin_hz) * norm;
+            let m = if have_low {
+                // Weight: 1 below CROSS_LO (use sharp low spectrum), 0 above CROSS_HI (short).
+                let w = ((CROSS_HI_HZ - f) / (CROSS_HI_HZ - CROSS_LO_HZ)).clamp(0.0, 1.0);
+                if w <= 0.0 {
+                    m_main
+                } else {
+                    let m_low = lerp_bin(low, f / low_bin_hz) * low_norm;
+                    m_low * w + m_main * (1.0 - w)
+                }
             } else {
-                0.0
+                m_main
             };
-            let norm = 2.0 / nbins as f32;
-            let target = (m * norm * POWER_GAIN).min(4.0);
+
+            let target = (m * POWER_GAIN).min(4.0);
             self.power[i] += (target - self.power[i]) * k;
         }
     }
