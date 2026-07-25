@@ -4,6 +4,7 @@ members = [
     "core",
     "spectrograph",
     "resonators",
+    "chladni",
 ]
 
 [workspace.dependencies]
