@@ -409,7 +409,7 @@ impl Exhibit for SpectralPlate {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
+            format: wgpu::TextureFormat::Rg32Float,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -457,7 +457,7 @@ impl Exhibit for SpectralPlate {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
+                        format: wgpu::TextureFormat::Rg32Float,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -546,6 +546,16 @@ impl Exhibit for SpectralPlate {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -604,6 +614,10 @@ impl Exhibit for SpectralPlate {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&field_view),
                 },
             ],
         });
@@ -922,7 +936,7 @@ struct Params {
 
 @group(0) @binding(0) var<storage, read> weights: array<f32>;
 @group(0) @binding(1) var<uniform> P: Params;
-@group(0) @binding(2) var vfield: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var vfield: texture_storage_2d<rg32float, write>;
 @group(0) @binding(3) var<storage, read> phases: array<vec2<f32>>;
 
 const TAU: f32 = 6.28318530718;
@@ -936,6 +950,8 @@ fn cs_field(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let M = P.mode_dim;
     var v = 0.0;
+    var best = 0.0;
+    var best_f = 82.0;
     for (var m: u32 = 1u; m <= M; m = m + 1u) {
         for (var n: u32 = 1u; n <= M; n = n + 1u) {
             let idx = (m - 1u) * M + (n - 1u);
@@ -943,10 +959,17 @@ fn cs_field(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ph = phases[idx];
             let cx = cos(TAU * f32(m) * x + ph.x);
             let cy = cos(TAU * f32(n) * y + ph.y);
-            v = v + w * cx * cx * cy * cy;
+            let contrib = w * cx * cx * cy * cy;
+            v = v + contrib;
+            if (contrib > best) {
+                best = contrib;
+                best_f = 25.0 * (f32(m) * f32(m) + 1.37 * f32(n) * f32(n));
+            }
         }
     }
-    textureStore(vfield, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(v, 0.0, 0.0, 0.0));
+    // Hue = normalized log-frequency of the dominant mode here (a spatial timbre map).
+    let hue = clamp((log(best_f) - log(40.0)) / (log(8000.0) - log(40.0)), 0.0, 1.0);
+    textureStore(vfield, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(v, hue, 0.0, 0.0));
 }
 "#;
 
@@ -1081,10 +1104,12 @@ struct Particle {
 
 @group(0) @binding(0) var<storage, read> particles: array<Particle>;
 @group(0) @binding(1) var<uniform> P: Params;
+@group(0) @binding(2) var vfield: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) speed: f32,
+    @location(1) hue: f32,
 };
 
 @vertex
@@ -1097,15 +1122,27 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     var out: VsOut;
     out.pos = vec4<f32>(px / res.x * 2.0 - 1.0, 1.0 - py / res.y * 2.0, 0.0, 1.0);
     out.speed = length(p.vel);
+    // Local dominant-frequency hue, sampled from the field.
+    let fs = i32(P.field_size);
+    let ix = clamp(i32(floor(p.pos.x * P.field_size)), 0, fs - 1);
+    let iy = clamp(i32(floor(p.pos.y * P.field_size)), 0, fs - 1);
+    out.hue = textureLoad(vfield, vec2<i32>(ix, iy), 0).y;
     return out;
+}
+
+fn hsv2rgb(h: f32, s: f32, v: f32) -> vec3<f32> {
+    let k = vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    let p = abs(fract(vec3<f32>(h, h, h) + k) * 6.0 - vec3<f32>(3.0, 3.0, 3.0));
+    let rgb = clamp(p - vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    return v * mix(vec3<f32>(1.0, 1.0, 1.0), rgb, s);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let settle = clamp(1.0 - in.speed * 3.0, 0.0, 1.0);
-    let warm = vec3<f32>(1.0, 0.82, 0.5);
-    let cool = vec3<f32>(0.5, 0.45, 0.6);
-    let col = mix(cool, warm, settle);
+    // Low frequency -> deep blue, high -> warm red (a thermal timbre map).
+    let h = 0.66 * (1.0 - in.hue);
+    let col = hsv2rgb(h, 0.62, 1.0);
     let a = 0.06 + 0.16 * settle;
     return vec4<f32>(col, a);
 }
