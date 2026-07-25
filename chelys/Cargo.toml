@@ -1,12 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "chelys-core",
-    "chelys-spectrograph",
+    "core",
+    "spectrograph",
+    "resonators",
 ]
 
 [workspace.dependencies]
-chelys-core = { path = "chelys-core" }
+chelys-core = { path = "core" }
 cpal = "0.15"
 rustfft = "6"
 wgpu = "24"
