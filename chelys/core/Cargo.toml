@@ -8,6 +8,7 @@ cpal = { workspace = true }
 rustfft = { workspace = true }
 hound = { workspace = true }
 wgpu = { workspace = true }
+png = "0.17"
 winit = { workspace = true }
 pollster = { workspace = true }
 bytemuck = { workspace = true }

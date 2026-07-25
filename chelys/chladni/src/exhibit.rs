@@ -57,6 +57,8 @@ pub struct Chladni {
     want_reset: bool,
     want_screenshot: bool,
     shot_index: u32,
+    capture: Option<chelys_core::capture::FrameCapture>,
+    capture_pending: bool,
 
     // GPU resources.
     particle_buf: Option<wgpu::Buffer>,
@@ -100,6 +102,8 @@ impl Chladni {
             want_reset: false,
             want_screenshot: false,
             shot_index: 0,
+            capture: None,
+            capture_pending: false,
             particle_buf: None,
             density_buf: None,
             uniform_buf: None,
@@ -138,6 +142,16 @@ impl Chladni {
     pub fn nudge_repulsion(&mut self, delta: f32) {
         self.repulsion = (self.repulsion + delta).clamp(0.0, 0.5);
         log::warn!(target: "chladni", "repulsion = {:.3}", self.repulsion);
+    }
+
+    /// Turn on the automated capture harness (a frame + a correlated CSV row every
+    /// `interval` seconds).
+    pub fn enable_capture(&mut self, interval: f32) {
+        self.capture = chelys_core::capture::FrameCapture::new(
+            "chladni",
+            interval,
+            "index,file,t_sec,rms,dominant_hz,mode,drive",
+        );
     }
 
     /// Regenerate random particle positions and upload them.
@@ -489,14 +503,11 @@ impl Exhibit for Chladni {
             self.want_reset = false;
         }
 
-        // Pitch -> target mode when we have a confident reading and the note is actually
-        // audible; otherwise hold the figure (so silence doesn't twitch the plate).
-        if features.rms > 0.008
-            && features.pitch_confidence > 0.4
-            && features.pitch_hz > 30.0
-            && features.pitch_hz < 600.0
-        {
-            self.target_mode = self.mode_from_hz(features.pitch_hz);
+        // Dominant frequency -> target mode when the note is audible; otherwise hold the
+        // figure. This is a raw, low-latency reading (the loudest partial over ~43 ms), more
+        // physical than a decoded pitch: the plate simply follows whatever shakes it hardest.
+        if features.rms > 0.008 && features.dominant_hz > 30.0 && features.dominant_hz < 1200.0 {
+            self.target_mode = self.mode_from_hz(features.dominant_hz);
         }
         // Smooth toward the target, fast enough to follow bends (~50 ms).
         let k = 1.0 - (-dt / 0.05).exp();
@@ -508,12 +519,24 @@ impl Exhibit for Chladni {
         let drive = BASE_DRIVE + (features.rms * DRIVE_K).clamp(0.0, DRIVE_MAX);
         let jitter = JITTER_BASE + self.shake;
 
+        // Capture harness: tick and mark this frame for a correlated capture.
+        let mut do_capture = false;
+        if let Some(cap) = self.capture.as_mut() {
+            if cap.tick(dt) {
+                do_capture = true;
+            }
+        }
+        if do_capture {
+            self.want_screenshot = true;
+            self.capture_pending = true;
+        }
+
         self.frame = self.frame.wrapping_add(1);
         if self.log_telemetry && self.frame % 30 == 0 {
             log::info!(
                 target: "chladni",
-                "rms={:.4} pitch={:.1}Hz conf={:.2} | mode={:.2} drive={:.2} jitter={:.3}",
-                features.rms, features.pitch_hz, features.pitch_confidence,
+                "rms={:.4} dom={:.1}Hz | mode={:.2} drive={:.2} jitter={:.3}",
+                features.rms, features.dominant_hz,
                 self.mode, drive, jitter
             );
         }
@@ -638,7 +661,22 @@ impl Exhibit for Chladni {
         ctx.queue.submit(std::iter::once(encoder.finish()));
 
         if let Some((buf, w, h, padded_bpr)) = shot {
-            self.save_screenshot(ctx, &buf, w, h, padded_bpr);
+            if self.capture_pending {
+                self.capture_pending = false;
+                let mode = self.mode;
+                if let Some(cap) = self.capture.as_mut() {
+                    let (idx, name, path) = cap.next_path();
+                    if chelys_core::capture::write_png(ctx, &buf, w, h, padded_bpr, &path) {
+                        let row = format!(
+                            "{idx},{name},{:.2},{:.4},{:.1},{:.2},{:.2}",
+                            cap.elapsed, features.rms, features.dominant_hz, mode, drive
+                        );
+                        cap.log_row(&row);
+                    }
+                }
+            } else {
+                self.save_screenshot(ctx, &buf, w, h, padded_bpr);
+            }
         }
 
         output.present();

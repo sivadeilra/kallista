@@ -373,6 +373,7 @@ dependencies = [
  "cpal",
  "hound",
  "log",
+ "png",
  "pollster",
  "rustfft",
  "wgpu",

@@ -165,8 +165,8 @@ impl Analyzer {
         // --- Pitch detection (autocorrelation on the windowed signal) ---
         let (pitch_hz, pitch_confidence) = self.estimate_pitch(&windowed);
 
-        // --- Low-latency band snapshot (short window) ---
-        let bands = self.compute_bands();
+        // --- Low-latency band snapshot + dominant frequency (short window) ---
+        let (bands, dominant_hz) = self.compute_bands();
 
         // Store previous magnitudes for next onset calc.
         self.prev_magnitudes.clear();
@@ -179,17 +179,20 @@ impl Analyzer {
             pitch_confidence,
             spectral_centroid,
             onset,
+            dominant_hz,
             bands,
         });
 
         Some(magnitudes)
     }
 
-    /// Compute the log-banded magnitude snapshot from the most recent short window.
-    fn compute_bands(&mut self) -> [f32; NUM_BANDS] {
+    /// Compute the log-banded magnitude snapshot and the dominant frequency from the most
+    /// recent short window. The dominant frequency is the loudest spectral peak in a musical
+    /// range, parabola-interpolated for sub-bin accuracy.
+    fn compute_bands(&mut self) -> ([f32; NUM_BANDS], f32) {
         let mut bands = [0.0f32; NUM_BANDS];
         if self.frame.len() < FAST_FFT_SIZE {
-            return bands;
+            return (bands, 0.0);
         }
         let start = self.frame.len() - FAST_FFT_SIZE;
         for (dst, (&s, &w)) in self
@@ -209,24 +212,54 @@ impl Analyzer {
         let ln_hi = BAND_HI_HZ.ln();
         let norm = 2.0 / FAST_FFT_SIZE as f32;
         let mut counts = [0u32; NUM_BANDS];
+
+        // Dominant-peak search range (musical fundamentals + low harmonics).
+        let dom_hi = 1000.0f32;
+        let mut peak_k = 0usize;
+        let mut peak_pow = 0.0f32;
+
         for k in 1..half {
             let f = k as f32 * bin_hz;
-            if f < BAND_LO_HZ || f > BAND_HI_HZ {
-                continue;
-            }
-            let t = (f.ln() - ln_lo) / (ln_hi - ln_lo);
-            let b = ((t * NUM_BANDS as f32) as usize).min(NUM_BANDS - 1);
             let c = self.fast_buf[k];
-            let mag = (c.re * c.re + c.im * c.im).sqrt() * norm;
-            bands[b] += mag;
-            counts[b] += 1;
+            let power = c.re * c.re + c.im * c.im;
+            if f >= BAND_LO_HZ && f <= BAND_HI_HZ {
+                let t = (f.ln() - ln_lo) / (ln_hi - ln_lo);
+                let b = ((t * NUM_BANDS as f32) as usize).min(NUM_BANDS - 1);
+                bands[b] += power.sqrt() * norm;
+                counts[b] += 1;
+            }
+            if f >= BAND_LO_HZ && f <= dom_hi && power > peak_pow {
+                peak_pow = power;
+                peak_k = k;
+            }
         }
         for b in 0..NUM_BANDS {
             if counts[b] > 0 {
                 bands[b] /= counts[b] as f32;
             }
         }
-        bands
+
+        // Parabolic interpolation around the peak for a smooth sub-bin frequency.
+        let dominant_hz = if peak_k > 1 && peak_k + 1 < half {
+            let mag = |i: usize| -> f32 {
+                let c = self.fast_buf[i];
+                (c.re * c.re + c.im * c.im).sqrt()
+            };
+            let a = mag(peak_k - 1);
+            let b = mag(peak_k);
+            let c = mag(peak_k + 1);
+            let denom = a - 2.0 * b + c;
+            let delta = if denom.abs() > 1e-9 {
+                0.5 * (a - c) / denom
+            } else {
+                0.0
+            };
+            (peak_k as f32 + delta.clamp(-0.5, 0.5)) * bin_hz
+        } else {
+            peak_k as f32 * bin_hz
+        };
+
+        (bands, dominant_hz)
     }
 
     /// Magnitude spectrum via a planned real-input FFT (rustfft).

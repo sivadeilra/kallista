@@ -103,6 +103,9 @@ pub struct AudioFeatures {
     pub spectral_centroid: f32,
     /// Onset strength (0 = steady, >0 = transient detected).
     pub onset: f32,
+    /// Dominant frequency (Hz) — the single loudest spectral peak over a short (~43 ms)
+    /// window. A raw, low-latency "what is the plate being shaken at" reading.
+    pub dominant_hz: f32,
     /// Low-latency log-banded magnitude spectrum (short-window FFT) for timbral drive.
     pub bands: [f32; NUM_BANDS],
 }
@@ -116,6 +119,7 @@ impl Default for AudioFeatures {
             pitch_confidence: 0.0,
             spectral_centroid: 0.0,
             onset: 0.0,
+            dominant_hz: 0.0,
             bands: [0.0; NUM_BANDS],
         }
     }
