@@ -112,8 +112,34 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 use winit::keyboard::{Key, NamedKey};
                 if event.state.is_pressed() {
-                    if let Key::Named(NamedKey::Escape) = event.logical_key {
-                        event_loop.exit();
+                    match event.logical_key.as_ref() {
+                        Key::Named(NamedKey::Escape) => event_loop.exit(),
+                        Key::Named(NamedKey::Space) => {
+                            if let Some(ex) = &mut self.exhibit {
+                                ex.request_screenshot();
+                            }
+                        }
+                        Key::Character("r") | Key::Character("R") => {
+                            if let Some(ex) = &mut self.exhibit {
+                                ex.reset();
+                            }
+                        }
+                        Key::Character("t") | Key::Character("T") => {
+                            if let Some(ex) = &mut self.exhibit {
+                                ex.toggle_world();
+                            }
+                        }
+                        Key::Character("]") => {
+                            if let Some(ex) = &mut self.exhibit {
+                                ex.nudge_repulsion(0.01);
+                            }
+                        }
+                        Key::Character("[") => {
+                            if let Some(ex) = &mut self.exhibit {
+                                ex.nudge_repulsion(-0.01);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
