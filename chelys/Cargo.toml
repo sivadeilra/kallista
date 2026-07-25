@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "chelys-core",
+    "chelys-spectrograph",
+]
+
+[workspace.dependencies]
+chelys-core = { path = "chelys-core" }
+cpal = "0.15"
+rustfft = "6"
+wgpu = "24"
+winit = "0.30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11"

@@ -1,0 +1,252 @@
+//! Real-time audio analysis: FFT, RMS, pitch detection, onset detection.
+//!
+//! Runs on its own thread (not the audio callback). Drains raw samples from the
+//! ring buffer, applies a window, computes an FFT, and extracts features into the
+//! `FeatureBuffer` for the render thread to read.
+
+use std::sync::Arc;
+
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
+
+use crate::bridge::{AudioFeatures, FeatureBuffer, RingBuffer};
+
+/// FFT size — 4096 samples at 48 kHz gives ~85 ms windows with ~11 Hz bin resolution.
+/// Good frequency resolution for bass fundamentals (low E = 41 Hz = bin ~4).
+const FFT_SIZE: usize = 4096;
+
+/// Hop size — how many new samples before we run a new FFT.
+/// 1024 at 48 kHz = ~21 ms, so ~47 analysis frames/sec.
+const HOP_SIZE: usize = 1024;
+
+/// The analysis engine. Holds the FFT window, scratch buffers, and state for
+/// onset detection (which needs the previous spectrum).
+pub struct Analyzer {
+    sample_rate: f32,
+    window: Vec<f32>,
+    /// Accumulated input samples (ring-buffer drain target).
+    inbox: Vec<f32>,
+    /// The analysis window buffer (FFT_SIZE samples).
+    frame: Vec<f32>,
+    /// Previous frame's magnitude spectrum (for onset / spectral flux).
+    prev_magnitudes: Vec<f32>,
+    /// Planned FFT (reused every frame; no per-frame allocation of the plan).
+    fft: Arc<dyn Fft<f32>>,
+    /// Scratch buffer for the complex FFT in/out (in-place).
+    fft_buf: Vec<Complex<f32>>,
+    /// Scratch buffer rustfft needs for its algorithm.
+    fft_scratch: Vec<Complex<f32>>,
+}
+
+impl Analyzer {
+    pub fn new(sample_rate: u32) -> Self {
+        // Hann window.
+        let window: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| {
+                let t = i as f32 / (FFT_SIZE - 1) as f32;
+                0.5 * (1.0 - (2.0 * std::f32::consts::PI * t).cos())
+            })
+            .collect();
+
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let scratch_len = fft.get_inplace_scratch_len();
+
+        Analyzer {
+            sample_rate: sample_rate as f32,
+            window,
+            inbox: Vec::with_capacity(HOP_SIZE * 4),
+            frame: vec![0.0; FFT_SIZE],
+            prev_magnitudes: vec![0.0; FFT_SIZE / 2 + 1],
+            fft,
+            fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+        }
+    }
+
+    /// Drain the ring buffer and run analysis. Returns the spectrum magnitudes
+    /// (FFT_SIZE/2+1 bins) for the most recent frame if a new frame was computed,
+    /// plus the features. Returns `None` if not enough samples have accumulated.
+    pub fn process(
+        &mut self,
+        ring: &RingBuffer,
+        features: &FeatureBuffer,
+    ) -> Option<Vec<f32>> {
+        ring.drain(&mut self.inbox);
+
+        if self.inbox.is_empty() {
+            return None;
+        }
+
+        // Append to our sliding buffer. We maintain a buffer of at least FFT_SIZE samples.
+        self.frame.extend_from_slice(&self.inbox);
+
+        // Only keep the latest FFT_SIZE + some margin.
+        if self.frame.len() > FFT_SIZE * 2 {
+            let drain = self.frame.len() - FFT_SIZE;
+            self.frame.drain(..drain);
+        }
+
+        if self.frame.len() < FFT_SIZE {
+            return None;
+        }
+
+        // Take the last FFT_SIZE samples.
+        let start = self.frame.len() - FFT_SIZE;
+        let windowed: Vec<f32> = self.frame[start..]
+            .iter()
+            .zip(&self.window)
+            .map(|(&s, &w)| s * w)
+            .collect();
+
+        // --- RMS and peak ---
+        let mut rms_sum = 0.0f64;
+        let mut peak = 0.0f32;
+        for &s in &windowed {
+            rms_sum += (s as f64) * (s as f64);
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+        let rms = (rms_sum / FFT_SIZE as f64).sqrt() as f32;
+
+        // --- FFT (real signal via full complex FFT; we keep the lower half) ---
+        let magnitudes = self.compute_magnitude_spectrum(&windowed);
+
+        // --- Spectral centroid ---
+        let bin_hz = self.sample_rate / FFT_SIZE as f32;
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (i, &m) in magnitudes.iter().enumerate() {
+            let f = i as f64 * bin_hz as f64;
+            num += f * m as f64;
+            den += m as f64;
+        }
+        let spectral_centroid = if den > 1e-12 { (num / den) as f32 } else { 0.0 };
+
+        // --- Onset detection (spectral flux, half-wave rectified) ---
+        let mut flux = 0.0f32;
+        for (i, (&cur, &prev)) in magnitudes.iter().zip(&self.prev_magnitudes).enumerate() {
+            let _ = i;
+            let diff = cur - prev;
+            if diff > 0.0 {
+                flux += diff;
+            }
+        }
+        // Normalize by number of bins.
+        let onset = flux / magnitudes.len() as f32;
+
+        // --- Pitch detection (autocorrelation on the windowed signal) ---
+        let (pitch_hz, pitch_confidence) = self.estimate_pitch(&windowed);
+
+        // Store previous magnitudes for next onset calc.
+        self.prev_magnitudes.clear();
+        self.prev_magnitudes.extend_from_slice(&magnitudes);
+
+        features.write(AudioFeatures {
+            rms,
+            peak,
+            pitch_hz,
+            pitch_confidence,
+            spectral_centroid,
+            onset,
+        });
+
+        Some(magnitudes)
+    }
+
+    /// Magnitude spectrum via a planned real-input FFT (rustfft).
+    /// Returns FFT_SIZE/2+1 magnitude values.
+    fn compute_magnitude_spectrum(&mut self, samples: &[f32]) -> Vec<f32> {
+        let n = samples.len();
+
+        // Load the real signal into the complex FFT buffer (imag = 0).
+        for (dst, &s) in self.fft_buf.iter_mut().zip(samples) {
+            dst.re = s;
+            dst.im = 0.0;
+        }
+
+        self.fft
+            .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
+
+        // Keep the non-redundant lower half (0 .. N/2).
+        let half = n / 2 + 1;
+        let mut magnitudes = Vec::with_capacity(half);
+        for c in &self.fft_buf[..half] {
+            magnitudes.push((c.re * c.re + c.im * c.im).sqrt());
+        }
+        magnitudes
+    }
+
+    /// Autocorrelation-based pitch estimation.
+    /// Returns (frequency_hz, confidence). Confidence is the normalized
+    /// autocorrelation peak height (0..1).
+    fn estimate_pitch(&self, samples: &[f32]) -> (f32, f32) {
+        let n = samples.len();
+
+        // Autocorrelation for lags corresponding to 20 Hz .. 500 Hz.
+        let min_lag = (self.sample_rate / 500.0) as usize;
+        let max_lag = (self.sample_rate / 20.0).min(n as f32 - 1.0) as usize;
+
+        if max_lag <= min_lag || max_lag >= n {
+            return (0.0, 0.0);
+        }
+
+        // R(0) for normalization.
+        let r0: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        if r0 < 1e-12 {
+            return (0.0, 0.0);
+        }
+
+        let mut best_lag = min_lag;
+        let mut best_r = f64::MIN;
+
+        for lag in min_lag..=max_lag {
+            let mut r = 0.0f64;
+            for i in 0..(n - lag) {
+                r += samples[i] as f64 * samples[i + lag] as f64;
+            }
+            if r > best_r {
+                best_r = r;
+                best_lag = lag;
+            }
+        }
+
+        let confidence = (best_r / r0).max(0.0).min(1.0) as f32;
+        let freq = self.sample_rate / best_lag as f32;
+
+        // Only report pitch if confidence is reasonable.
+        if confidence > 0.3 {
+            (freq, confidence)
+        } else {
+            (0.0, confidence)
+        }
+    }
+}
+
+/// Spawn the analysis loop on a dedicated thread. Returns the join handle.
+pub fn spawn_analysis_thread(
+    ring: Arc<RingBuffer>,
+    features: Arc<FeatureBuffer>,
+    spectrum_buf: Arc<std::sync::Mutex<Vec<f32>>>,
+    sample_rate: u32,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("chelys-analysis".into())
+        .spawn(move || {
+            let mut analyzer = Analyzer::new(sample_rate);
+            loop {
+                if let Some(magnitudes) = analyzer.process(&ring, &features) {
+                    // Publish the latest spectrum for the spectrograph.
+                    if let Ok(mut buf) = spectrum_buf.lock() {
+                        buf.clear();
+                        buf.extend_from_slice(&magnitudes);
+                    }
+                }
+                // Sleep briefly to yield CPU. With a real FFT this is cheap, so a
+                // short interval gives crisp time resolution (~500 frames/sec ceiling).
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })
+        .expect("Failed to spawn analysis thread")
+}
