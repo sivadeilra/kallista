@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 
-use crate::bridge::{AudioFeatures, FeatureBuffer, RingBuffer};
+use crate::bridge::{AudioFeatures, FeatureBuffer, RingBuffer, NUM_BANDS};
 
 /// FFT size — 4096 samples at 48 kHz gives ~85 ms windows with ~11 Hz bin resolution.
 /// Good frequency resolution for bass fundamentals (low E = 41 Hz = bin ~4).
@@ -17,6 +17,14 @@ const FFT_SIZE: usize = 4096;
 /// Hop size — how many new samples before we run a new FFT.
 /// 1024 at 48 kHz = ~21 ms, so ~47 analysis frames/sec.
 const HOP_SIZE: usize = 1024;
+
+/// Short FFT for the low-latency band snapshot — 2048 samples (~43 ms) trades some
+/// bass resolution for roughly half the window latency of the main FFT.
+const FAST_FFT_SIZE: usize = 2048;
+
+/// Band edges for the log-spaced timbral snapshot.
+const BAND_LO_HZ: f32 = 40.0;
+const BAND_HI_HZ: f32 = 8000.0;
 
 /// The analysis engine. Holds the FFT window, scratch buffers, and state for
 /// onset detection (which needs the previous spectrum).
@@ -35,6 +43,11 @@ pub struct Analyzer {
     fft_buf: Vec<Complex<f32>>,
     /// Scratch buffer rustfft needs for its algorithm.
     fft_scratch: Vec<Complex<f32>>,
+    /// Short FFT + Hann window for the low-latency band snapshot.
+    fast_fft: Arc<dyn Fft<f32>>,
+    fast_window: Vec<f32>,
+    fast_buf: Vec<Complex<f32>>,
+    fast_scratch: Vec<Complex<f32>>,
 }
 
 impl Analyzer {
@@ -51,6 +64,15 @@ impl Analyzer {
         let fft = planner.plan_fft_forward(FFT_SIZE);
         let scratch_len = fft.get_inplace_scratch_len();
 
+        let fast_fft = planner.plan_fft_forward(FAST_FFT_SIZE);
+        let fast_scratch_len = fast_fft.get_inplace_scratch_len();
+        let fast_window: Vec<f32> = (0..FAST_FFT_SIZE)
+            .map(|i| {
+                let t = i as f32 / (FAST_FFT_SIZE - 1) as f32;
+                0.5 * (1.0 - (2.0 * std::f32::consts::PI * t).cos())
+            })
+            .collect();
+
         Analyzer {
             sample_rate: sample_rate as f32,
             window,
@@ -60,6 +82,10 @@ impl Analyzer {
             fft,
             fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
             fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            fast_fft,
+            fast_window,
+            fast_buf: vec![Complex::new(0.0, 0.0); FAST_FFT_SIZE],
+            fast_scratch: vec![Complex::new(0.0, 0.0); fast_scratch_len],
         }
     }
 
@@ -139,6 +165,9 @@ impl Analyzer {
         // --- Pitch detection (autocorrelation on the windowed signal) ---
         let (pitch_hz, pitch_confidence) = self.estimate_pitch(&windowed);
 
+        // --- Low-latency band snapshot (short window) ---
+        let bands = self.compute_bands();
+
         // Store previous magnitudes for next onset calc.
         self.prev_magnitudes.clear();
         self.prev_magnitudes.extend_from_slice(&magnitudes);
@@ -150,9 +179,54 @@ impl Analyzer {
             pitch_confidence,
             spectral_centroid,
             onset,
+            bands,
         });
 
         Some(magnitudes)
+    }
+
+    /// Compute the log-banded magnitude snapshot from the most recent short window.
+    fn compute_bands(&mut self) -> [f32; NUM_BANDS] {
+        let mut bands = [0.0f32; NUM_BANDS];
+        if self.frame.len() < FAST_FFT_SIZE {
+            return bands;
+        }
+        let start = self.frame.len() - FAST_FFT_SIZE;
+        for (dst, (&s, &w)) in self
+            .fast_buf
+            .iter_mut()
+            .zip(self.frame[start..].iter().zip(&self.fast_window))
+        {
+            dst.re = s * w;
+            dst.im = 0.0;
+        }
+        self.fast_fft
+            .process_with_scratch(&mut self.fast_buf, &mut self.fast_scratch);
+
+        let bin_hz = self.sample_rate / FAST_FFT_SIZE as f32;
+        let half = FAST_FFT_SIZE / 2;
+        let ln_lo = BAND_LO_HZ.ln();
+        let ln_hi = BAND_HI_HZ.ln();
+        let norm = 2.0 / FAST_FFT_SIZE as f32;
+        let mut counts = [0u32; NUM_BANDS];
+        for k in 1..half {
+            let f = k as f32 * bin_hz;
+            if f < BAND_LO_HZ || f > BAND_HI_HZ {
+                continue;
+            }
+            let t = (f.ln() - ln_lo) / (ln_hi - ln_lo);
+            let b = ((t * NUM_BANDS as f32) as usize).min(NUM_BANDS - 1);
+            let c = self.fast_buf[k];
+            let mag = (c.re * c.re + c.im * c.im).sqrt() * norm;
+            bands[b] += mag;
+            counts[b] += 1;
+        }
+        for b in 0..NUM_BANDS {
+            if counts[b] > 0 {
+                bands[b] /= counts[b] as f32;
+            }
+        }
+        bands
     }
 
     /// Magnitude spectrum via a planned real-input FFT (rustfft).

@@ -1,2 +1,6 @@
 # Rust build output
 /target/
+
+# Generated test assets and capture output (regenerable via chelys-tonegen / --capture)
+/testaudio/
+/captures/

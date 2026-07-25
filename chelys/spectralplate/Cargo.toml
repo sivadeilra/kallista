@@ -1,0 +1,14 @@
+[package]
+name = "chelys-spectralplate"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+chelys-core = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+png = "0.17"

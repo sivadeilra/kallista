@@ -83,6 +83,9 @@ impl RingBuffer {
 
 // ---- Feature buffer (sequence-locked, tear-free) ----
 
+/// Number of log-spaced bands in the low-latency spectral snapshot (`AudioFeatures::bands`).
+pub const NUM_BANDS: usize = 64;
+
 /// Audio features extracted by the analysis thread, consumed by the render thread.
 /// Updated once per analysis frame (~60-120 Hz), read once per render frame.
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +103,8 @@ pub struct AudioFeatures {
     pub spectral_centroid: f32,
     /// Onset strength (0 = steady, >0 = transient detected).
     pub onset: f32,
+    /// Low-latency log-banded magnitude spectrum (short-window FFT) for timbral drive.
+    pub bands: [f32; NUM_BANDS],
 }
 
 impl Default for AudioFeatures {
@@ -111,6 +116,7 @@ impl Default for AudioFeatures {
             pitch_confidence: 0.0,
             spectral_centroid: 0.0,
             onset: 0.0,
+            bands: [0.0; NUM_BANDS],
         }
     }
 }

@@ -5,12 +5,15 @@ members = [
     "spectrograph",
     "resonators",
     "chladni",
+    "spectralplate",
+    "tonegen",
 ]
 
 [workspace.dependencies]
 chelys-core = { path = "core" }
 cpal = "0.15"
 rustfft = "6"
+hound = "3"
 wgpu = "24"
 winit = "0.30"
 pollster = "0.4"
