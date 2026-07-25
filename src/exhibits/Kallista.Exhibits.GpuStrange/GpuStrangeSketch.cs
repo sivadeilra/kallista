@@ -21,7 +21,7 @@ public sealed unsafe class GpuStrangeSketch : IGpuSketch, IConfigurableSketch
     private const int ParticleCount = 2_000_000;
     private const int ThreadGroupSize = 256;
 
-    private static readonly string[] AttractorNames = { "Lorenz", "Aizawa", "Thomas", "Halvorsen" };
+    private static readonly string[] AttractorNames = { "Lorenz", "Aizawa", "Thomas", "Halvorsen", "Dadras", "Chen" };
     private static readonly string[] ColorModeNames = { "Ember", "Aurora", "Ice", "Confetti" };
 
     public string Title => "Kallista · Strange";
@@ -466,17 +466,31 @@ public sealed unsafe class GpuStrangeSketch : IGpuSketch, IConfigurableSketch
                 float b = 0.208;
                 return float3(sin(p.y) - b * p.x, sin(p.z) - b * p.y, sin(p.x) - b * p.z);
             }
-            // Halvorsen
-            float av = 1.4;
-            return float3(-av * p.x - 4.0 * p.y - 4.0 * p.z - p.y * p.y,
-                          -av * p.y - 4.0 * p.z - 4.0 * p.x - p.z * p.z,
-                          -av * p.z - 4.0 * p.x - 4.0 * p.y - p.x * p.x);
+            if (a == 3) // Halvorsen
+            {
+                float av = 1.4;
+                return float3(-av * p.x - 4.0 * p.y - 4.0 * p.z - p.y * p.y,
+                              -av * p.y - 4.0 * p.z - 4.0 * p.x - p.z * p.z,
+                              -av * p.z - 4.0 * p.x - 4.0 * p.y - p.x * p.x);
+            }
+            if (a == 4) // Dadras
+            {
+                float aa = 3.0, bb = 2.7, cc = 1.7, dd = 2.0, ee = 9.0;
+                return float3(p.y - aa * p.x + bb * p.y * p.z,
+                              cc * p.y - p.x * p.z + p.z,
+                              dd * p.x * p.y - ee * p.z);
+            }
+            // Chen (double-scroll)
+            float ca = 35.0, cb = 3.0, cc2 = 28.0;
+            return float3(ca * (p.y - p.x),
+                          (cc2 - ca) * p.x - p.x * p.z + cc2 * p.y,
+                          p.x * p.y - cb * p.z);
         }
 
-        float dtFor(uint a)      { return a == 0 ? 0.0045 : (a == 1 ? 0.009 : (a == 2 ? 0.022 : 0.006)); }
-        float3 centerFor(uint a) { return a == 0 ? float3(0, 0, 25) : (a == 1 ? float3(0, 0, 0.2) : (a == 3 ? float3(-2.5, -2.5, -2.5) : float3(0, 0, 0))); }
-        float scaleFor(uint a)   { return a == 0 ? 1.0 / 30.0 : (a == 1 ? 1.0 / 2.1 : (a == 2 ? 1.0 / 5.5 : 1.0 / 13.0)); }
-        float3 boundFor(uint a)  { return a == 0 ? float3(40, 45, 45) : (a == 1 ? float3(3, 3, 3) : (a == 2 ? float3(9, 9, 9) : float3(16, 16, 16))); }
+        float dtFor(uint a)      { return a == 0 ? 0.0045 : (a == 1 ? 0.009 : (a == 2 ? 0.022 : (a == 3 ? 0.006 : (a == 4 ? 0.004 : 0.0022)))); }
+        float3 centerFor(uint a) { return a == 0 ? float3(0, 0, 25) : (a == 1 ? float3(0, 0, 0.2) : (a == 3 ? float3(-2.5, -2.5, -2.5) : (a == 5 ? float3(0, 0, 24) : float3(0, 0, 0)))); }
+        float scaleFor(uint a)   { return a == 0 ? 1.0 / 30.0 : (a == 1 ? 1.0 / 2.1 : (a == 2 ? 1.0 / 5.5 : (a == 3 ? 1.0 / 13.0 : (a == 4 ? 1.0 / 22.0 : 1.0 / 34.0)))); }
+        float3 boundFor(uint a)  { return a == 0 ? float3(40, 45, 45) : (a == 1 ? float3(3, 3, 3) : (a == 2 ? float3(9, 9, 9) : (a == 3 ? float3(16, 16, 16) : (a == 4 ? float3(50, 50, 50) : float3(60, 60, 70))))); }
 
         float3 seedFor(uint a, float s, float t)
         {
@@ -484,7 +498,9 @@ public sealed unsafe class GpuStrangeSketch : IGpuSketch, IConfigurableSketch
             if (a == 0) return float3(0, 0, 25) + r * 4.0;
             if (a == 1) return r * 0.6;
             if (a == 2) return r * 8.0;
-            return float3(-1.5, -1.5, -1.5) + r * 3.0;
+            if (a == 3) return float3(-1.5, -1.5, -1.5) + r * 3.0;
+            if (a == 4) return r * 6.0;
+            return float3(0, 0, 24) + r * 6.0;  // Chen
         }
 
         [numthreads(256, 1, 1)]
