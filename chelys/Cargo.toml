@@ -7,6 +7,7 @@ members = [
     "chladni",
     "spectralplate",
     "tonegen",
+    "fountain",
 ]
 
 [workspace.dependencies]

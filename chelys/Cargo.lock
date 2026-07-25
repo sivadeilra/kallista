@@ -381,6 +381,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "chelys-fountain"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "chelys-core",
+ "env_logger",
+ "log",
+ "png",
+ "pollster",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "chelys-resonators"
 version = "0.1.0"
 dependencies = [
