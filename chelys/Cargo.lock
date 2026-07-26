@@ -395,6 +395,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chelys-ostinato"
+version = "0.1.0"
+dependencies = [
+ "chelys-core",
+ "env_logger",
+ "log",
+]
+
+[[package]]
 name = "chelys-resonators"
 version = "0.1.0"
 dependencies = [

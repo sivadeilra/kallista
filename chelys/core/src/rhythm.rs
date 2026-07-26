@@ -1,0 +1,206 @@
+//! Rhythm perception: a fixed-rate onset function and a tempogram.
+//!
+//! The main [`crate::analysis::Analyzer`] runs at an irregular cadence (driven by however
+//! many samples happen to be available), which is fine for spectra but useless for rhythm,
+//! where *timing* is everything. So the rhythm analyzer keeps its own fixed-hop STFT and emits
+//! one onset-strength sample per hop at a steady rate (~94 Hz). It then autocorrelates that
+//! onset stream across a bank of candidate periods (50-200 BPM) to build a **tempogram** — the
+//! rhythmic twin of a spectrum. No tempo is imposed: whichever period the player's onsets
+//! reinforce simply grows a peak, wherever it falls in the range, and tracks them as they drift.
+
+use std::sync::Arc;
+
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
+
+/// STFT window for the onset detector.
+const WIN: usize = 1024;
+/// Hop between onset-function samples. 512 at 48 kHz = ~10.7 ms -> ODF rate ~93.75 Hz.
+const HOP: usize = 512;
+
+/// How much onset history to keep (samples of the ODF). ~11 s at 93.75 Hz.
+const ODF_HIST: usize = 1024;
+/// How many recent ODF samples the autocorrelation actually uses (~8.2 s).
+const ODF_USABLE: usize = 768;
+
+/// Tempo axis: number of bins and the BPM range they span.
+pub const TEMPO_BINS: usize = 180;
+pub const BPM_LO: f32 = 50.0;
+pub const BPM_HI: f32 = 200.0;
+
+/// Recompute the (relatively expensive) tempogram at most every this many new ODF samples.
+const TEMPOGRAM_EVERY: u32 = 4; // ~43 ms -> ~23 Hz update rate
+
+pub struct RhythmAnalyzer {
+    odf_rate: f32,
+
+    // Fixed-hop STFT state.
+    window: Vec<f32>,
+    fft: Arc<dyn Fft<f32>>,
+    fft_buf: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
+    prev_mag: Vec<f32>,
+    /// Raw sample history and the index of the next hop's start within it.
+    history: Vec<f32>,
+    next_hop: usize,
+
+    // Onset detection function ring (most recent last).
+    odf: Vec<f32>,
+    hops_since_tempogram: u32,
+
+    // Published results.
+    tempogram: Vec<f32>, // smoothed, normalized 0..1
+    tempo_bpm: f32,
+    tempo_strength: f32,
+}
+
+impl RhythmAnalyzer {
+    pub fn new(sample_rate: u32) -> Self {
+        let window: Vec<f32> = (0..WIN)
+            .map(|i| {
+                let t = i as f32 / (WIN - 1) as f32;
+                0.5 * (1.0 - (2.0 * std::f32::consts::PI * t).cos())
+            })
+            .collect();
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(WIN);
+        let scratch_len = fft.get_inplace_scratch_len();
+        RhythmAnalyzer {
+            odf_rate: sample_rate as f32 / HOP as f32,
+            window,
+            fft,
+            fft_buf: vec![Complex::new(0.0, 0.0); WIN],
+            fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            prev_mag: vec![0.0; WIN / 2 + 1],
+            history: Vec::with_capacity(WIN * 4),
+            next_hop: 0,
+            odf: Vec::with_capacity(ODF_HIST),
+            hops_since_tempogram: 0,
+            tempogram: vec![0.0; TEMPO_BINS],
+            tempo_bpm: 0.0,
+            tempo_strength: 0.0,
+        }
+    }
+
+    pub fn tempogram(&self) -> &[f32] {
+        &self.tempogram
+    }
+    pub fn tempo_bpm(&self) -> f32 {
+        self.tempo_bpm
+    }
+    pub fn tempo_strength(&self) -> f32 {
+        self.tempo_strength
+    }
+
+    /// Feed newly arrived raw samples. Processes as many fixed hops as are available.
+    pub fn push_samples(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.history.extend_from_slice(samples);
+
+        while self.next_hop + WIN <= self.history.len() {
+            self.process_hop(self.next_hop);
+            self.next_hop += HOP;
+        }
+
+        // Trim consumed history to keep memory bounded, keeping the tail we still need.
+        if self.next_hop >= WIN * 4 {
+            let drop = self.next_hop - WIN; // keep the last WIN samples for continuity
+            self.history.drain(..drop);
+            self.next_hop -= drop;
+        }
+    }
+
+    /// Compute one onset-function sample from the window starting at `start`.
+    fn process_hop(&mut self, start: usize) {
+        for (dst, (&s, &w)) in self
+            .fft_buf
+            .iter_mut()
+            .zip(self.history[start..start + WIN].iter().zip(&self.window))
+        {
+            dst.re = s * w;
+            dst.im = 0.0;
+        }
+        self.fft
+            .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
+
+        // Log-compressed spectral flux (half-wave rectified). Compression keeps a single loud
+        // bass note from swamping the crisp broadband attacks we want to track.
+        let mut flux = 0.0f32;
+        for (k, prev) in self.prev_mag.iter_mut().enumerate() {
+            let c = self.fft_buf[k];
+            let mag = (c.re * c.re + c.im * c.im).sqrt();
+            let comp = (1.0 + mag).ln();
+            let diff = comp - *prev;
+            if diff > 0.0 {
+                flux += diff;
+            }
+            *prev = comp;
+        }
+
+        if self.odf.len() == ODF_HIST {
+            self.odf.remove(0);
+        }
+        self.odf.push(flux);
+
+        self.hops_since_tempogram += 1;
+        if self.hops_since_tempogram >= TEMPOGRAM_EVERY {
+            self.hops_since_tempogram = 0;
+            self.update_tempogram();
+        }
+    }
+
+    /// Autocorrelate the recent onset function across the BPM bank and update the tempogram.
+    fn update_tempogram(&mut self) {
+        let n = self.odf.len();
+        if n < 64 {
+            return;
+        }
+        let w = n.min(ODF_USABLE);
+        let base = n - w;
+
+        // Enhance: subtract the local mean and half-wave rectify so sustained energy doesn't
+        // count, only the fluctuations (onsets) do.
+        let mean = self.odf[base..].iter().sum::<f32>() / w as f32;
+        let mut e = vec![0.0f32; w];
+        let mut energy = 0.0f32;
+        for i in 0..w {
+            let v = (self.odf[base + i] - mean).max(0.0);
+            e[i] = v;
+            energy += v * v;
+        }
+        if energy < 1e-6 {
+            // Silence / no onsets: let the tempogram fade toward zero.
+            for t in self.tempogram.iter_mut() {
+                *t *= 0.9;
+            }
+            self.tempo_strength *= 0.9;
+            return;
+        }
+
+        let smooth = 0.35; // EMA factor for a stable but responsive display
+        let mut best_val = 0.0f32;
+        let mut best_bpm = 0.0f32;
+        for b in 0..TEMPO_BINS {
+            let bpm = BPM_LO + (BPM_HI - BPM_LO) * b as f32 / (TEMPO_BINS - 1) as f32;
+            let lag_f = self.odf_rate * 60.0 / bpm;
+            let lag = lag_f.round() as usize;
+            let mut r = 0.0f32;
+            if lag < w {
+                for i in lag..w {
+                    r += e[i] * e[i - lag];
+                }
+                r /= energy;
+            }
+            let r = r.clamp(0.0, 1.0);
+            let sm = self.tempogram[b] + (r - self.tempogram[b]) * smooth;
+            self.tempogram[b] = sm;
+            if sm > best_val {
+                best_val = sm;
+                best_bpm = bpm;
+            }
+        }
+        self.tempo_bpm = best_bpm;
+        self.tempo_strength = best_val;
+    }
+}

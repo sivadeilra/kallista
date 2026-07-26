@@ -33,6 +33,17 @@ fn main() {
     write(&dir, "sweep", &sweep(41.2, 330.0, dur));
     write(&dir, "chord", &chord(&[82.41, 123.47, 164.81], dur));
 
+    // --- Rhythmic test clips (percussive bass plucks) for tempo detection ---
+    // Steady tempos, an accelerando, a swung feel, a son clave, and a random control that
+    // should NOT lock. Longer clips so the tempogram has several beats of context.
+    let rdur = 14.0;
+    write(&dir, "click_120", &rhythm(&steady(120.0, rdur), rdur));
+    write(&dir, "click_90", &rhythm(&steady(90.0, rdur), rdur));
+    write(&dir, "accel_80_140", &rhythm(&accel(80.0, 140.0, rdur), rdur));
+    write(&dir, "swing_120", &rhythm(&swing(120.0, rdur), rdur));
+    write(&dir, "clave_120", &rhythm(&clave(120.0, rdur), rdur));
+    write(&dir, "rand_onsets", &rhythm(&random_onsets(rdur, 3.0), rdur));
+
     println!("Wrote test tones to {}", dir.display());
 }
 
@@ -106,6 +117,129 @@ fn chord(freqs: &[f32], dur: f32) -> Vec<f32> {
     normalize(&mut out);
     envelope(&mut out);
     out
+}
+
+// ---- Rhythm test signals ----
+
+/// Render a list of onset times (seconds) as short percussive bass plucks: a broadband click
+/// transient plus a fast-decaying low tone, so the onset detector sees clear attacks.
+fn rhythm(onsets: &[f32], dur: f32) -> Vec<f32> {
+    let n = (SR as f32 * dur) as usize;
+    let mut out = vec![0.0f32; n];
+    let pf = 90.0; // pluck pitch (Hz)
+    let decay = 0.12; // tone decay time constant (s)
+    let mut seed: u32 = 0x1234_5678;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed & 0x00ff_ffff) as f32 / 0x0080_0000 as f32 - 1.0
+    };
+    let tone_len = (decay * 6.0 * SR as f32) as usize;
+    let click_len = (0.003 * SR as f32) as usize; // 3 ms broadband attack
+    for &t0 in onsets {
+        let start = (t0 * SR as f32) as usize;
+        for j in 0..tone_len {
+            let idx = start + j;
+            if idx >= n {
+                break;
+            }
+            let t = j as f32 / SR as f32;
+            let env = (-t / decay).exp();
+            let tone = (TAU * pf * t).sin()
+                + 0.5 * (TAU * 2.0 * pf * t).sin()
+                + 0.3 * (TAU * 3.0 * pf * t).sin();
+            let click = if j < click_len {
+                (1.0 - j as f32 / click_len as f32) * noise()
+            } else {
+                0.0
+            };
+            out[idx] += env * tone + 0.6 * click;
+        }
+    }
+    normalize(&mut out);
+    envelope(&mut out);
+    out
+}
+
+/// Onset times for a steady tempo.
+fn steady(bpm: f32, dur: f32) -> Vec<f32> {
+    let period = 60.0 / bpm;
+    let mut t = 0.0;
+    let mut v = Vec::new();
+    while t < dur {
+        v.push(t);
+        t += period;
+    }
+    v
+}
+
+/// Onset times for a linear tempo ramp (accelerando), stepping by the current period.
+fn accel(bpm0: f32, bpm1: f32, dur: f32) -> Vec<f32> {
+    let mut t = 0.0;
+    let mut v = Vec::new();
+    while t < dur {
+        v.push(t);
+        let frac = (t / dur).clamp(0.0, 1.0);
+        let bpm = bpm0 + (bpm1 - bpm0) * frac;
+        t += 60.0 / bpm;
+    }
+    v
+}
+
+/// Onset times for a swung feel: a downbeat plus a swung eighth at 2/3 of the beat.
+fn swing(bpm: f32, dur: f32) -> Vec<f32> {
+    let beat = 60.0 / bpm;
+    let mut t = 0.0;
+    let mut v = Vec::new();
+    while t < dur {
+        v.push(t);
+        let off = t + beat * (2.0 / 3.0);
+        if off < dur {
+            v.push(off);
+        }
+        t += beat;
+    }
+    v
+}
+
+/// Onset times for a son clave (3-2) over a 16-sixteenth cycle (two 4/4 bars).
+fn clave(bpm: f32, dur: f32) -> Vec<f32> {
+    let beat = 60.0 / bpm;
+    let six = beat / 4.0;
+    let pattern = [0usize, 3, 6, 10, 12];
+    let cycle = 16.0 * six;
+    let mut base = 0.0;
+    let mut v = Vec::new();
+    while base < dur {
+        for &p in &pattern {
+            let t = base + p as f32 * six;
+            if t < dur {
+                v.push(t);
+            }
+        }
+        base += cycle;
+    }
+    v
+}
+
+/// Random (Poisson) onset times — a control with no periodicity; the tempogram should stay flat.
+fn random_onsets(dur: f32, rate_hz: f32) -> Vec<f32> {
+    let mut seed: u32 = 0x9e37_79b9;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed & 0x00ff_ffff) as f32 / 0x0100_0000 as f32
+    };
+    let mut t = 0.0;
+    let mut v = Vec::new();
+    while t < dur {
+        v.push(t);
+        let u = next().max(1e-3);
+        t += -u.ln() / rate_hz;
+    }
+    v
 }
 
 fn normalize(buf: &mut [f32]) {

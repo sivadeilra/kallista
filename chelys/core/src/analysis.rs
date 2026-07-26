@@ -66,6 +66,9 @@ pub struct Analyzer {
     low_bins: usize,
     /// Whether to compute the long-FFT low spectrum (only the fountain needs it).
     enable_low: bool,
+    /// Fixed-rate onset function + tempogram (only computed when enabled).
+    rhythm: crate::rhythm::RhythmAnalyzer,
+    enable_rhythm: bool,
 }
 
 impl Analyzer {
@@ -122,6 +125,8 @@ impl Analyzer {
             low_spectrum: vec![0.0; low_bins],
             low_bins,
             enable_low: false,
+            rhythm: crate::rhythm::RhythmAnalyzer::new(sample_rate),
+            enable_rhythm: false,
         }
     }
 
@@ -134,6 +139,12 @@ impl Analyzer {
         features: &FeatureBuffer,
     ) -> Option<Vec<f32>> {
         ring.drain(&mut self.inbox);
+
+        // Feed the fixed-hop rhythm analyzer with the newly arrived samples (it maintains its
+        // own steady time base, independent of this method's irregular cadence).
+        if self.enable_rhythm {
+            self.rhythm.push_samples(&self.inbox);
+        }
 
         if self.inbox.is_empty() {
             return None;
@@ -221,6 +232,8 @@ impl Analyzer {
             spectral_centroid,
             onset,
             dominant_hz,
+            tempo_bpm: self.rhythm.tempo_bpm(),
+            tempo_strength: self.rhythm.tempo_strength(),
             bands,
         });
 
@@ -333,6 +346,12 @@ impl Analyzer {
         &self.low_spectrum
     }
 
+    /// The most recent tempogram (normalized 0..1 across TEMPO_BINS spanning BPM_LO..BPM_HI).
+    /// All zeros unless rhythm analysis is enabled.
+    pub fn tempogram(&self) -> &[f32] {
+        self.rhythm.tempogram()
+    }
+
     /// Magnitude spectrum via a planned real-input FFT (rustfft).
     /// Returns FFT_SIZE/2+1 magnitude values.
     fn compute_magnitude_spectrum(&mut self, samples: &[f32]) -> Vec<f32> {
@@ -429,8 +448,37 @@ pub fn spawn_analysis_thread(
         .expect("Failed to spawn analysis thread")
 }
 
-/// Like [`spawn_analysis_thread`], but also publishes a high-resolution low-frequency spectrum
-/// (from a long FFT) into `low_spectrum_buf`. Used by exhibits that need a crisp low end.
+/// Like [`spawn_analysis_thread`], but also enables rhythm analysis and publishes the tempogram
+/// (normalized 0..1 across the BPM bank) into `tempogram_buf`. Tempo estimate + strength are
+/// also written into `AudioFeatures`. Used by rhythm-oriented exhibits.
+pub fn spawn_analysis_thread_with_rhythm(
+    ring: Arc<RingBuffer>,
+    features: Arc<FeatureBuffer>,
+    spectrum_buf: Arc<std::sync::Mutex<Vec<f32>>>,
+    tempogram_buf: Arc<std::sync::Mutex<Vec<f32>>>,
+    sample_rate: u32,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("chelys-analysis".into())
+        .spawn(move || {
+            let mut analyzer = Analyzer::new(sample_rate);
+            analyzer.enable_rhythm = true;
+            loop {
+                if let Some(magnitudes) = analyzer.process(&ring, &features) {
+                    if let Ok(mut buf) = spectrum_buf.lock() {
+                        buf.clear();
+                        buf.extend_from_slice(&magnitudes);
+                    }
+                }
+                if let Ok(mut buf) = tempogram_buf.lock() {
+                    buf.clear();
+                    buf.extend_from_slice(analyzer.tempogram());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })
+        .expect("Failed to spawn analysis thread")
+}
 pub fn spawn_analysis_thread_with_low(
     ring: Arc<RingBuffer>,
     features: Arc<FeatureBuffer>,
