@@ -159,11 +159,18 @@ impl RhythmAnalyzer {
             e2 += s * s;
         }
         let rms = (e2 / WIN as f32).sqrt();
-        self.level += (rms - self.level) * 0.15;
+        // Attack fast, release slow: the gate should reflect whether we're in a *playing
+        // passage*, holding open across the gaps between plucks and only closing after a second
+        // or two of real silence. A fast level would instead pump the whole skyline per pluck.
+        let a = if rms > self.level { 0.30 } else { 0.008 };
+        self.level += (rms - self.level) * a;
+        // The floor is the *quiet* baseline. Follow it down instantly, but only let it rise
+        // while the gate is closed (i.e. we're not playing) -- otherwise a long steady groove
+        // slowly lifts the floor into itself and the gate closes on the player.
         if self.level < self.floor {
-            self.floor = self.level; // follow the quiet baseline down quickly
-        } else {
-            self.floor += (self.level - self.floor) * 0.0005; // ...and creep up very slowly
+            self.floor = self.level;
+        } else if self.gate < 0.15 {
+            self.floor += (self.level - self.floor) * 0.02;
         }
         self.floor = self.floor.max(ABS_FLOOR);
         let lo = self.floor * GATE_LO_MULT;
