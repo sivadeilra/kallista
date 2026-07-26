@@ -5,5 +5,9 @@ edition = "2021"
 
 [dependencies]
 chelys-core = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }

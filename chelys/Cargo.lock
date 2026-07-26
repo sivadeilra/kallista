@@ -398,9 +398,13 @@ dependencies = [
 name = "chelys-ostinato"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "chelys-core",
  "env_logger",
  "log",
+ "pollster",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]
