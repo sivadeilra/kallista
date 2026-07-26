@@ -23,12 +23,17 @@ const F_HI: f32 = 400.0;
 const GRAVITY: f32 = 0.8;
 const LAUNCH: f32 = 0.6; // launch speed per sqrt(power); keeps leap height within the frame
 const DRIFT: f32 = 0.25; // sideways nudge on wire contact
-const POWER_GAIN: f32 = 4.0;
+const POWER_GAIN: f32 = 2.8;
 
 // Crossover for the sharp (long-FFT) low end: below CROSS_LO_HZ use the high-resolution
 // spectrum, above CROSS_HI_HZ use the responsive short spectrum, blend linearly between.
 const CROSS_LO_HZ: f32 = 200.0;
 const CROSS_HI_HZ: f32 = 300.0;
+
+// Peak doming: unsharp-mask the power profile against a wide local average so each spectral
+// peak becomes a rounded dome (center launches higher than the flanks) instead of a flat top.
+const PEAK_RADIUS: usize = 9; // half-width of the local-average window, in power bins
+const PEAK_SHARPEN: f32 = 0.6; // how strongly to lift the center above its surroundings
 
 /// Linear interpolation of a magnitude spectrum at a fractional bin index (0 outside range).
 fn lerp_bin(spectrum: &[f32], bin: f32) -> f32 {
@@ -161,13 +166,14 @@ impl Fountain {
 
         let ln_lo = F_LO.ln();
         let ln_hi = F_HI.ln();
-        let k = 1.0 - (-dt / 0.04).exp();
+
+        // First pass: resample the (blended) magnitude spectrum onto the log-frequency x axis.
+        let mut raw = [0.0f32; POWER_BINS];
         for i in 0..POWER_BINS {
             let t = i as f32 / (POWER_BINS - 1) as f32;
             let f = (ln_lo + t * (ln_hi - ln_lo)).exp();
-
             let m_main = lerp_bin(spectrum, f / bin_hz) * norm;
-            let m = if have_low {
+            raw[i] = if have_low {
                 // Weight: 1 below CROSS_LO (use sharp low spectrum), 0 above CROSS_HI (short).
                 let w = ((CROSS_HI_HZ - f) / (CROSS_HI_HZ - CROSS_LO_HZ)).clamp(0.0, 1.0);
                 if w <= 0.0 {
@@ -179,8 +185,21 @@ impl Fountain {
             } else {
                 m_main
             };
+        }
 
-            let target = (m * POWER_GAIN).min(4.0);
+        // Second pass: unsharp-mask against a wide local average so each peak domes up in the
+        // middle and tapers at the edges, then smooth toward the target with an EMA.
+        let k = 1.0 - (-dt / 0.04).exp();
+        for i in 0..POWER_BINS {
+            let lo = i.saturating_sub(PEAK_RADIUS);
+            let hi = (i + PEAK_RADIUS).min(POWER_BINS - 1);
+            let mut sum = 0.0;
+            for j in lo..=hi {
+                sum += raw[j];
+            }
+            let blur = sum / (hi - lo + 1) as f32;
+            let shaped = (raw[i] + PEAK_SHARPEN * (raw[i] - blur)).max(0.0);
+            let target = (shaped * POWER_GAIN).min(4.0);
             self.power[i] += (target - self.power[i]) * k;
         }
     }
@@ -195,10 +214,13 @@ impl Fountain {
             (s & 0x00ff_ffff) as f32 / 0x0100_0000 as f32
         };
         for _ in 0..PARTICLES {
-            init.push(next()); // x uniformly along the wire
+            let x = next();
+            init.push(x); // x uniformly along the wire
             init.push(0.0); // y on the wire
             init.push(0.0); // vx
             init.push(0.0); // vy
+            init.push(x); // hue parameter (starts matched to its own frequency)
+            init.push(0.0); // spare
         }
         init
     }
@@ -607,6 +629,7 @@ struct Params {
 struct Particle {
     pos: vec2<f32>,
     vel: vec2<f32>,
+    extra: vec2<f32>, // x = hue parameter (eases toward current frequency), y = spare
 };
 
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
@@ -648,7 +671,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // random sideways nudge so the sand migrates outward over many bounces.
     if (pos.y <= 0.0) {
         pos.y = 0.0;
-        vel.y = P.launch * sqrt(max(pw, 0.0));
+        // Per-grain launch spread so a fountain has a soft, living top rather than a hard cap.
+        let lr = 0.88 + 0.24 * rand01(i * 7u + P.frame * 40503u);
+        vel.y = P.launch * sqrt(max(pw, 0.0)) * lr;
         let r = rand01(i * 3u + P.frame * 2654435761u) - 0.5;
         vel.x = vel.x * 0.4 + r * P.drift;
     }
@@ -661,6 +686,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Gentle horizontal drag so grains settle rather than drifting forever.
     vel.x *= exp(-2.5 * P.dt);
+
+    // Ease this grain's colour toward the hue of its current frequency (x). Grains that drift
+    // sideways carry their old colour and blend toward the new one, so migration reads as
+    // colour mixing rather than an instant recolour.
+    let hue_rate = 1.0 - exp(-2.5 * P.dt);
+    p.extra.x = p.extra.x + (clamp(pos.x, 0.0, 1.0) - p.extra.x) * hue_rate;
 
     p.pos = pos;
     p.vel = vel;
@@ -679,6 +710,7 @@ struct Params {
 struct Particle {
     pos: vec2<f32>,
     vel: vec2<f32>,
+    extra: vec2<f32>, // x = hue parameter (eases toward current frequency), y = spare
 };
 
 @group(0) @binding(0) var<storage, read> particles: array<Particle>;
@@ -698,7 +730,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     let ndc_y = p.pos.y * 2.0 - 1.0;
     var out: VsOut;
     out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.hue = p.pos.x;       // frequency -> hue
+    out.hue = p.extra.x;     // carried colour, eased toward current frequency
     out.height = p.pos.y;
     return out;
 }
@@ -717,6 +749,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Grains glow a little brighter as they leap higher.
     let v = 0.6 + 0.4 * clamp(in.height * 1.5, 0.0, 1.0);
     let col = hsv2rgb(h, 0.6, v);
-    return vec4<f32>(col, 0.14);
+    return vec4<f32>(col, 0.18);
 }
 "#;
