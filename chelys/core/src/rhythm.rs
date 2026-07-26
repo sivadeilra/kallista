@@ -40,6 +40,14 @@ const PREF_SIGMA: f32 = 0.6; // in log-tempo units
 /// the global best (prevents octave flips and neighbour twitching).
 const HYST: f32 = 0.82;
 
+/// Noise gate: the tempogram is scale-invariant (it normalizes by its own energy), so without
+/// a gate it paints phantom peaks from room/cable noise when nobody is playing. We track the
+/// signal level and a slowly-adapting quiet baseline, and fade the tempogram out unless the
+/// level is several times that baseline. Ratio-based, so it is independent of input gain.
+const ABS_FLOOR: f32 = 1e-4; // absolute RMS floor so a dead-silent input can't divide to nonsense
+const GATE_LO_MULT: f32 = 2.5; // level must exceed floor * this before the gate begins to open
+const GATE_HI_MULT: f32 = 6.0; // ...and reach floor * this to open fully
+
 /// BPM at a given tempogram bin.
 fn bpm_of(b: usize) -> f32 {
     BPM_LO + (BPM_HI - BPM_LO) * b as f32 / (TEMPO_BINS - 1) as f32
@@ -74,6 +82,11 @@ pub struct RhythmAnalyzer {
     tempo_bpm: f32,
     tempo_strength: f32,
     last_bpm: f32, // previous reported tempo, for inertia
+
+    // Noise gate state.
+    level: f32, // fast EMA of per-hop RMS
+    floor: f32, // slowly-adapting quiet baseline
+    gate: f32,  // smoothed 0..1 "is anything being played"
 }
 
 impl RhythmAnalyzer {
@@ -102,6 +115,9 @@ impl RhythmAnalyzer {
             tempo_bpm: 0.0,
             tempo_strength: 0.0,
             last_bpm: 0.0,
+            level: 0.0,
+            floor: ABS_FLOOR,
+            gate: 0.0,
         }
     }
 
@@ -137,6 +153,25 @@ impl RhythmAnalyzer {
 
     /// Compute one onset-function sample from the window starting at `start`.
     fn process_hop(&mut self, start: usize) {
+        // Signal level + adaptive noise floor for the gate.
+        let mut e2 = 0.0f32;
+        for &s in &self.history[start..start + WIN] {
+            e2 += s * s;
+        }
+        let rms = (e2 / WIN as f32).sqrt();
+        self.level += (rms - self.level) * 0.15;
+        if self.level < self.floor {
+            self.floor = self.level; // follow the quiet baseline down quickly
+        } else {
+            self.floor += (self.level - self.floor) * 0.0005; // ...and creep up very slowly
+        }
+        self.floor = self.floor.max(ABS_FLOOR);
+        let lo = self.floor * GATE_LO_MULT;
+        let hi = self.floor * GATE_HI_MULT;
+        let g = ((self.level - lo) / (hi - lo).max(1e-9)).clamp(0.0, 1.0);
+        let g = g * g * (3.0 - 2.0 * g); // smoothstep
+        self.gate += (g - self.gate) * 0.2;
+
         for (dst, (&s, &w)) in self
             .fft_buf
             .iter_mut()
@@ -214,6 +249,8 @@ impl RhythmAnalyzer {
                 r /= energy;
             }
             let r = r.clamp(0.0, 1.0);
+            // Apply the noise gate so silence/noise can't normalize up into phantom peaks.
+            let r = r * self.gate;
             self.tempogram[b] += (r - self.tempogram[b]) * smooth;
         }
         self.pick_tempo();
