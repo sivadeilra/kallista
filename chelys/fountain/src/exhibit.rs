@@ -684,13 +684,15 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pos.x < 0.0) { pos.x = -pos.x; vel.x = -vel.x; }
     if (pos.x > 1.0) { pos.x = 2.0 - pos.x; vel.x = -vel.x; }
 
-    // Gentle horizontal drag so grains settle rather than drifting forever.
-    vel.x *= exp(-2.5 * P.dt);
+    // Gentle horizontal drag so grains settle rather than drifting forever. Loose enough that
+    // grains keep some sideways momentum through their arc and spray into neighbouring bands.
+    vel.x *= exp(-1.9 * P.dt);
 
-    // Ease this grain's colour toward the hue of its current frequency (x). Grains that drift
-    // sideways carry their old colour and blend toward the new one, so migration reads as
-    // colour mixing rather than an instant recolour.
-    let hue_rate = 1.0 - exp(-2.5 * P.dt);
+    // Ease this grain's colour toward the hue of its current frequency (x), but slowly (~3 s
+    // time constant). A grain flung up at one frequency and drifting sideways keeps its old
+    // colour well into the next band, so lateral migration reads as colour mixing rather than
+    // an instant recolour.
+    let hue_rate = 1.0 - exp(-0.33 * P.dt);
     p.extra.x = p.extra.x + (clamp(pos.x, 0.0, 1.0) - p.extra.x) * hue_rate;
 
     p.pos = pos;
