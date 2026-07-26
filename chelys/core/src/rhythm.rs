@@ -30,6 +30,28 @@ pub const BPM_HI: f32 = 200.0;
 /// Recompute the (relatively expensive) tempogram at most every this many new ODF samples.
 const TEMPOGRAM_EVERY: u32 = 4; // ~43 ms -> ~23 Hz update rate
 
+/// Perceptual tempo preference: a gentle log-Gaussian bias toward a comfortable tactus, used
+/// only when *choosing* the reported beat among the tempogram's octave-related peaks (the
+/// tempogram itself is left raw). Centered near 100 BPM so pure pulses report their natural
+/// level instead of collapsing to the slowest bin.
+const PREF_BPM: f32 = 100.0;
+const PREF_SIGMA: f32 = 0.6; // in log-tempo units
+/// Inertia: keep the current lock if the peak near it is at least this fraction as salient as
+/// the global best (prevents octave flips and neighbour twitching).
+const HYST: f32 = 0.82;
+
+/// BPM at a given tempogram bin.
+fn bpm_of(b: usize) -> f32 {
+    BPM_LO + (BPM_HI - BPM_LO) * b as f32 / (TEMPO_BINS - 1) as f32
+}
+/// Nearest tempogram bin for a given BPM.
+fn bin_of(bpm: f32) -> usize {
+    let t = (bpm - BPM_LO) / (BPM_HI - BPM_LO);
+    (t * (TEMPO_BINS - 1) as f32)
+        .round()
+        .clamp(0.0, (TEMPO_BINS - 1) as f32) as usize
+}
+
 pub struct RhythmAnalyzer {
     odf_rate: f32,
 
@@ -51,6 +73,7 @@ pub struct RhythmAnalyzer {
     tempogram: Vec<f32>, // smoothed, normalized 0..1
     tempo_bpm: f32,
     tempo_strength: f32,
+    last_bpm: f32, // previous reported tempo, for inertia
 }
 
 impl RhythmAnalyzer {
@@ -78,6 +101,7 @@ impl RhythmAnalyzer {
             tempogram: vec![0.0; TEMPO_BINS],
             tempo_bpm: 0.0,
             tempo_strength: 0.0,
+            last_bpm: 0.0,
         }
     }
 
@@ -179,12 +203,9 @@ impl RhythmAnalyzer {
         }
 
         let smooth = 0.35; // EMA factor for a stable but responsive display
-        let mut best_val = 0.0f32;
-        let mut best_bpm = 0.0f32;
         for b in 0..TEMPO_BINS {
-            let bpm = BPM_LO + (BPM_HI - BPM_LO) * b as f32 / (TEMPO_BINS - 1) as f32;
-            let lag_f = self.odf_rate * 60.0 / bpm;
-            let lag = lag_f.round() as usize;
+            let bpm = bpm_of(b);
+            let lag = (self.odf_rate * 60.0 / bpm).round() as usize;
             let mut r = 0.0f32;
             if lag < w {
                 for i in lag..w {
@@ -193,14 +214,55 @@ impl RhythmAnalyzer {
                 r /= energy;
             }
             let r = r.clamp(0.0, 1.0);
-            let sm = self.tempogram[b] + (r - self.tempogram[b]) * smooth;
-            self.tempogram[b] = sm;
-            if sm > best_val {
-                best_val = sm;
-                best_bpm = bpm;
+            self.tempogram[b] += (r - self.tempogram[b]) * smooth;
+        }
+        self.pick_tempo();
+    }
+
+    /// Choose the reported tempo from the tempogram: a perceptual preference selects among the
+    /// octave-related peaks, and inertia holds the current lock to avoid flip-flopping.
+    fn pick_tempo(&mut self) {
+        let pref = |bpm: f32| {
+            let l = (bpm / PREF_BPM).ln() / PREF_SIGMA;
+            (-0.5 * l * l).exp()
+        };
+        let mut best_b = 0usize;
+        let mut best_sal = 0.0f32;
+        for b in 0..TEMPO_BINS {
+            let sal = self.tempogram[b] * pref(bpm_of(b));
+            if sal > best_sal {
+                best_sal = sal;
+                best_b = b;
             }
         }
-        self.tempo_bpm = best_bpm;
-        self.tempo_strength = best_val;
+        // Lost the pulse: report the weak best and allow fresh acquisition next time.
+        if best_sal < 0.05 {
+            self.tempo_bpm = bpm_of(best_b);
+            self.tempo_strength = self.tempogram[best_b];
+            self.last_bpm = 0.0;
+            return;
+        }
+        // Inertia: if the peak near our last lock is still nearly as salient, stay there.
+        let mut chosen = best_b;
+        if self.last_bpm > 0.0 {
+            let lb = bin_of(self.last_bpm);
+            let lo = lb.saturating_sub(3);
+            let hi = (lb + 3).min(TEMPO_BINS - 1);
+            let mut lb_best = lb;
+            let mut lb_sal = 0.0f32;
+            for b in lo..=hi {
+                let s = self.tempogram[b] * pref(bpm_of(b));
+                if s > lb_sal {
+                    lb_sal = s;
+                    lb_best = b;
+                }
+            }
+            if lb_sal >= HYST * best_sal {
+                chosen = lb_best;
+            }
+        }
+        self.tempo_bpm = bpm_of(chosen);
+        self.tempo_strength = self.tempogram[chosen];
+        self.last_bpm = self.tempo_bpm;
     }
 }
