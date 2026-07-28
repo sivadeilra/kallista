@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Kallista.Canvas;
 using Kallista.Gpu;
+using NAudio.Wave;
 using Silk.NET.Core.Native;
 using Silk.NET.Direct3D11;
 using Silk.NET.DXGI;
@@ -55,6 +56,7 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
 
     private static readonly string[] BoardNames = { "Bell", "Stars", "Twin", "Narrow" };
     private static readonly string[] ColorNames = { "Sand", "Slate", "Ember" };
+    private static readonly string[] SoundNames = { "Off", "On" };
 
     // Grain state.
     private readonly float[] _px = new float[MaxGrains];
@@ -63,6 +65,9 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private readonly float[] _vy = new float[MaxGrains];
     private readonly float[] _ax = new float[MaxGrains];
     private readonly float[] _ay = new float[MaxGrains];
+    private readonly float[] _aprevX = new float[MaxGrains];
+    private readonly float[] _aprevY = new float[MaxGrains];
+    private readonly float[] _acoust = new float[MaxGrains];   // per-grain contact jerk this frame (audio tap)
     private readonly float[] _shade = new float[MaxGrains];
     private readonly byte[] _active = new byte[MaxGrains];
     private readonly byte[] _colorTag = new byte[MaxGrains];   // 0 sand, 1 blue, 2 red (persists across chambers)
@@ -158,15 +163,30 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
     private string? _diagPath;
     private long _diagFrame;
 
+    // Audio — the sound of sand, driven by per-grain contact jerk.
+    private const float PowerRef = 45f;       // mean jerk-power mapping to full hiss (calibrated)
+    private const float ClickThresh = 22f;    // per-grain jerk counting as a strong impact
+    private ReposeAudio? _audio;
+    private bool _soundOn;
+    private float _level = 0.7f;
+    private float _hissSmooth;
+    private string? _audioLogPath;
+    private bool _audioLogOn;
+    private long _audioFrame;
+    private WaveFileWriter? _wavWriter;   // offline render of the real sim audio
+    private float[] _wavBuf = new float[4096];
+
     public IReadOnlyList<SketchOption> Options => new[]
     {
         new SketchOption { Name = "Board", Choices = BoardNames, DefaultIndex = 0, OnSelected = SetBoard },
         new SketchOption { Name = "Color", Choices = ColorNames, DefaultIndex = 0, OnSelected = i => _colorMode = i },
+        new SketchOption { Name = "Sound", Choices = SoundNames, DefaultIndex = 0, OnSelected = SetSound },
     };
 
     public IReadOnlyList<SketchSlider> Sliders => new[]
     {
         new SketchSlider { Name = "Exposure", Min = 0.4, Max = 3, Default = 1.2, Format = "0.00", OnChanged = v => _exposure = (float)v },
+        new SketchSlider { Name = "Volume", Min = 0.0, Max = 1.0, Default = 0.7, Format = "0.00", OnChanged = v => _level = (float)v },
     };
 
     private void SetBoard(int i)
@@ -180,6 +200,16 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
             case 3: _pinsOn = true; _pinShape = 0; _twin = false; _apA = 0; _apB = 0; _wall = 0.45f; break;   // Narrow
         }
         _needRestart = true;
+    }
+
+    private void SetSound(int i)
+    {
+        _soundOn = i == 1;
+        if (_soundOn && _audio == null)
+        {
+            _audio = new ReposeAudio();
+            _audio.Start();
+        }
     }
 
     private void Restart()
@@ -236,6 +266,16 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         CreateStates();
         CreateSizedResources(ctx);
         _diagPath = Environment.GetEnvironmentVariable("KALLISTA_REPOSE_LOG");
+        _audioLogPath = Environment.GetEnvironmentVariable("KALLISTA_REPOSE_AUDIO_LOG");
+        _audioLogOn = !string.IsNullOrEmpty(_audioLogPath);
+        string? wavPath = Environment.GetEnvironmentVariable("KALLISTA_REPOSE_WAV");
+        if (!string.IsNullOrEmpty(wavPath))
+        {
+            // Offline: drive the synth headless (no device) and write its output to a WAV.
+            _audio = new ReposeAudio();
+            _soundOn = true;
+            _wavWriter = new WaveFileWriter(wavPath, WaveFormat.CreateIeeeFloatWaveFormat(48000, 2));
+        }
         _needRestart = true;
     }
 
@@ -431,6 +471,8 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         int count = _released;
         if (count > 0)
         {
+            bool acoustOn = _soundOn || _audioLogOn;
+            if (acoustOn) Array.Clear(_acoust, 0, count);
             float sub = dt / Substeps;
             float dragF = Math.Max(0f, 1f - Drag * sub);
             for (int s = 0; s < Substeps; s++)
@@ -444,6 +486,12 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
                     float vy = (_vy[i] + _ay[i] * sub) * dragF;
                     float sp2 = vx * vx + vy * vy;
                     if (sp2 > MaxSpeed * MaxSpeed) { float sc = MaxSpeed / MathF.Sqrt(sp2); vx *= sc; vy *= sc; }
+                    if (acoustOn)
+                    {
+                        float jx = _ax[i] - _aprevX[i], jy = _ay[i] - _aprevY[i];
+                        _acoust[i] += MathF.Sqrt(jx * jx + jy * jy);
+                        _aprevX[i] = _ax[i]; _aprevY[i] = _ay[i];
+                    }
                     _vx[i] = vx; _vy[i] = vy;
                     _px[i] += vx * sub;
                     _py[i] += vy * sub;
@@ -485,6 +533,64 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
         // chamber (-2) while draining — a hold-then-descend rhythm.
         float target = _stage == 2 ? -2f : 0f;
         _camY += (target - _camY) * MathF.Min(1f, dt * 1.2f);
+
+        DriveAudio(count);
+
+        if (_wavWriter != null)
+        {
+            int n = (int)MathF.Round(48000f * dt);
+            if (n > 0)
+            {
+                if (_wavBuf.Length < n * 2) _wavBuf = new float[n * 2];
+                _audio!.Synth.Read(_wavBuf, 0, n * 2);
+                _wavWriter.WriteSamples(_wavBuf, 0, n * 2);
+            }
+        }
+    }
+
+    // Reduce the per-grain contact jerk into audio features and voice them.
+    private void DriveAudio(int count)
+    {
+        if (!_soundOn && !_audioLogOn) return;
+
+        double pw = 0, wsum = 0, cx = 0, cx2 = 0;
+        int strong = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (_active[i] == 0) continue;
+            float a = _acoust[i];
+            if (a <= 0f) continue;
+            pw += a; wsum += a;
+            float x = _px[i];
+            cx += a * x; cx2 += a * x * x;
+            if (a > ClickThresh) strong++;
+        }
+
+        float powerRaw = (float)(pw / Math.Max(1, count));
+        float level = Math.Clamp(MathF.Sqrt(powerRaw / PowerRef), 0f, 1f);
+        _hissSmooth += (level - _hissSmooth) * 0.30f;
+        float centroid = wsum > 1e-6 ? (float)(cx / wsum) : 0f;
+        float varx = wsum > 1e-6 ? (float)(cx2 / wsum - centroid * centroid) : 0f;
+        float width = Math.Clamp(0.25f + MathF.Sqrt(MathF.Max(0f, varx)) * 1.5f, 0f, 1f);
+        float pan = Math.Clamp(centroid, -1f, 1f);
+
+        _audio?.SetHiss(_hissSmooth, _soundOn, _level, pan, width);
+
+        // Clicks: a handful of transients for the strongest impacts (rate tracks strong-impact count).
+        if (_soundOn && strong > 0)
+        {
+            int n = Math.Min(5, 1 + strong / 30);
+            for (int k = 0; k < n; k++)
+            {
+                float amp = Math.Clamp(0.25f + _hissSmooth * 0.7f, 0f, 1f) * (0.7f + 0.3f * (float)_rng.NextDouble());
+                float p = Math.Clamp(centroid + (float)(_rng.NextDouble() - 0.5) * 0.7f, -1f, 1f);
+                float bright = 0.35f + 0.5f * (float)_rng.NextDouble();
+                _audio.Click(amp, p, bright);
+            }
+        }
+
+        if (_audioLogOn && (++_audioFrame % 3 == 0))
+            File.AppendAllText(_audioLogPath!, $"f={_audioFrame} stage={_stage} cur={_typeCur} raw={powerRaw:0.00} level={_hissSmooth:0.000} pan={pan:0.00} width={width:0.00} strong={strong}\n");
     }
 
     private void BuildGrid(int count)
@@ -1010,6 +1116,9 @@ public sealed unsafe class GpuReposeSketch : IGpuSketch, IConfigurableSketch, IP
 
     public void Dispose()
     {
+        _audio?.Dispose();
+        try { _wavWriter?.Dispose(); } catch { }
+        _wavWriter = null;
         DisposeTarget(ref _bloomTexB, ref _bloomRtvB, ref _bloomSrvB);
         DisposeTarget(ref _bloomTexA, ref _bloomRtvA, ref _bloomSrvA);
         DisposeTarget(ref _screenTex, ref _screenRtv, ref _screenSrv);
