@@ -33,13 +33,18 @@ public enum Band { Net, Spiral, ChevronDown, ChevronUp, Diamond, Bar }
 public sealed class SinnetPattern
 {
     public const int Cords = 24;
-    public const float Dx = 0.052f;
-    public const float BarY = 0.86f;
-    public const float BottomY = -0.80f;
 
-    private const float KnotH = 0.078f;      // vertical extent of one square knot
-    private const float HalfH = 0.042f;      // one half knot of a spiral sinnet
-    private const float ChevH = 0.150f;      // one diagonal hitch band
+    // The frame is part of the composition, so its proportions belong to the panel, not the app.
+    public readonly float Dx;
+    public readonly float BarY;
+    public readonly float BottomY;
+    public readonly float CordRadius;
+    public readonly int Format;
+    private readonly float _s;
+
+    private readonly float KnotH;      // vertical extent of one square knot
+    private readonly float HalfH;      // one half knot of a spiral sinnet
+    private readonly float ChevH;      // one diagonal hitch band
 
     public readonly List<CordNode>[] Paths = new List<CordNode>[Cords];
     public readonly float[] Tone = new float[Cords];
@@ -105,14 +110,30 @@ public sealed class SinnetPattern
     private readonly Random _rng;
     private float _y;
 
-    public static float SlotX(int slot) => (slot - (Cords - 1) * 0.5f) * Dx;
+    public static float SlotXFor(float dx, int slot) => (slot - (Cords - 1) * 0.5f) * dx;
+
+    public float SlotX(int slot) => (slot - (Cords - 1) * 0.5f) * Dx;
 
     /// <summary>How far down the panel the work has reached.</summary>
     public float Y => _y;
 
-    public SinnetPattern(Random rng, int dyeMode)
+    public SinnetPattern(Random rng, int dyeMode, int format = 0)
     {
         _rng = rng;
+        Format = format;
+        // 0 portrait (tall, for hierarchy), 1 panel, 2 landscape (wide, for things side by side)
+        (Dx, BarY, BottomY) = format switch
+        {
+            1 => (0.058f, 0.74f, -0.66f),
+            2 => (0.070f, 0.58f, -0.44f),
+            _ => (0.046f, 0.90f, -0.80f),
+        };
+        _s = Dx / 0.052f;
+        KnotH = 0.078f * _s;
+        HalfH = 0.042f * _s;
+        ChevH = 0.150f * _s;
+        CordRadius = Dx * 0.200f;
+
         for (int i = 0; i < Cords; i++)
         {
             Paths[i] = new List<CordNode>(256);
@@ -541,11 +562,22 @@ public sealed class SinnetPattern
     /// secondary one, held in a relationship the archetype names. The archetype fixes who is
     /// above, who is wider, how far apart they stand, and what passes between them.
     /// </summary>
-    public static SinnetPattern Compose(Random rng, float density, int patternMode, int dyeMode, int archetype = 0, int mount = 0)
+    public static SinnetPattern Compose(Random rng, float density, int patternMode, int dyeMode, int archetype = 0, int mount = 0, int format = 0)
     {
-        var pat = new SinnetPattern(rng, dyeMode);
-        float d = Math.Clamp(density, 0f, 1f);
         var arc = archetype == 0 ? 1 + rng.Next(5) : archetype;
+
+        // Hierarchy wants height; two subjects side by side want width; enclosure wants neither.
+        int fmt = format > 0 ? format - 1 : arc switch
+        {
+            1 => 0,                                   // king: the drop is the deference
+            2 => rng.NextDouble() < 0.7 ? 2 : 1,      // lovers: room to stand abreast
+            3 => 0,                                   // quest: the gift descends
+            4 => 1,
+            _ => rng.NextDouble() < 0.5 ? 1 : 2,      // mother: enclosure has no preferred axis
+        };
+
+        var pat = new SinnetPattern(rng, dyeMode, fmt);
+        float d = Math.Clamp(density, 0f, 1f);
 
         // the hardware can echo the scene: a ring encloses, two parted rods suit two subjects
         int form = mount > 0 ? mount - 1
@@ -592,7 +624,7 @@ public sealed class SinnetPattern
                 pat.Recipe.Add("quest");
                 var giver = Mask((0, 15));
                 var heir = Mask((8, 15));
-                int knots = Math.Min(10, Math.Max(4, (int)(pat.Room(0.60f) / HalfH)));
+                int knots = Math.Min(10, Math.Max(4, (int)(pat.Room(0.60f) / pat.HalfH)));
                 if (knots >= 4) pat.Spiral(knots, giver);
                 pat.Silence(Lerp(0.16f, 0.07f, d));
                 pat.TieMass(rng, giver, 1, d, 0.46f);

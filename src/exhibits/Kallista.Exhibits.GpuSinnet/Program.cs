@@ -41,7 +41,7 @@ static class Program
             int arc = i % 6;
             try
             {
-                var pat = SinnetPattern.Compose(rng, d, mode, i % 3, arc, i % 4);
+                var pat = SinnetPattern.Compose(rng, d, mode, i % 3, arc, i % 4, i % 4);
                 int nodes = 0;
                 for (int c = 0; c < SinnetPattern.Cords; c++)
                 {
@@ -50,6 +50,7 @@ static class Program
                     {
                         if (float.IsNaN(nd.X) || float.IsNaN(nd.Y)) throw new Exception($"NaN node on cord {c}");
                         if (nd.Y < lowestY) lowestY = nd.Y;
+                        if (nd.Y < pat.BottomY - 0.09f) throw new Exception($"cord {c} ran {pat.BottomY - nd.Y:0.000} past the hem (format {pat.Format})");
                     }
                 }
                 if (nodes > worst) worst = nodes;
@@ -84,6 +85,7 @@ static class Program
             Configure(sketch, "Reading", reading);
             if (args.Length >= 8) Configure(sketch, "Scene", args[7]);
             if (args.Length >= 9) Configure(sketch, "Mount", args[8]);
+            if (args.Length >= 10) Configure(sketch, "Format", args[9]);
             ((IConfigurableSketch)sketch).Sliders.First(s => s.Name == "Density").OnChanged?.Invoke(density);
 
             var host = new D3D11SketchHost(sketch) { Dock = DockStyle.Fill };

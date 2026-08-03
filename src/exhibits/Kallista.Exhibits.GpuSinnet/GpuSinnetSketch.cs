@@ -34,6 +34,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     private static readonly string[] ReadingNames = { "Material", "Twist", "Cord" };
     private static readonly string[] ArchetypeNames = { "Auto", "King", "Lovers", "Quest", "Warrior", "Mother" };
     private static readonly string[] MountNames = { "Auto", "Bar", "Hoop", "Twin" };
+    private static readonly string[] FormatNames = { "Auto", "Portrait", "Panel", "Landscape" };
 
     private int _patternMode;
     private int _palette;
@@ -41,6 +42,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     private int _reading;
     private int _archetype;
     private int _mount;
+    private int _format;
     private float _density = 0.55f;
     private float _exposure = 1.15f;
 
@@ -48,6 +50,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     {
         new SketchOption { Name = "Scene", Choices = ArchetypeNames, DefaultIndex = 0, OnSelected = i => { _archetype = i; _needRetie = true; } },
         new SketchOption { Name = "Mount", Choices = MountNames, DefaultIndex = 0, OnSelected = i => { _mount = i; _needRetie = true; } },
+        new SketchOption { Name = "Format", Choices = FormatNames, DefaultIndex = 0, OnSelected = i => { _format = i; _needRetie = true; } },
         new SketchOption { Name = "Pattern", Choices = PatternNames, DefaultIndex = 0, OnSelected = i => { _patternMode = i; _needRetie = true; } },
         new SketchOption { Name = "Material", Choices = MaterialNames, DefaultIndex = 0, OnSelected = i => _material = i },
         new SketchOption { Name = "Palette", Choices = PaletteNames, DefaultIndex = 0, OnSelected = i => { _palette = i; _needRetie = true; } },
@@ -94,7 +97,10 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
 
     private bool _needRetie = true;
     private int _stage;          // 0 tying, 1 hanging, 2 releasing
-    private float _tieY = SinnetPattern.BarY;
+    private float _tieY = 0.9f;
+    private float _barY = 0.90f;
+    private float _bottomY = -0.80f;
+    private float _cordR = 0.0104f;
     private float _stageT;
     private float _fade = 1f;
     private float _sway, _swayV;
@@ -306,14 +312,14 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     {
         _panelSeed = _forcedSeed >= 0 ? _forcedSeed : _master.Next(1, int.MaxValue);
         var rng = new Random(_panelSeed);
-        var pat = SinnetPattern.Compose(rng, _density, _patternMode, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0), _archetype, _mount);
+        var pat = SinnetPattern.Compose(rng, _density, _patternMode, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0), _archetype, _mount, _format);
         _recipe = string.Join(" · ", pat.Recipe);
         if (pat.Caption != _caption) { _caption = pat.Caption; BuildCaption(_caption); }
         _capAlpha = 0f;
 
         Flatten(pat);
         _stage = 0;
-        _tieY = SinnetPattern.BarY + 0.06f;
+        _tieY = _barY + 0.06f;
         _stageT = 0;
         _fade = 1f;
         _sway = 0; _swayV = 0;
@@ -377,6 +383,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
 
     private void Flatten(SinnetPattern pat)
     {
+        _barY = pat.BarY; _bottomY = pat.BottomY; _cordR = pat.CordRadius;
         int n = 0;
         for (int c = 0; c < SinnetPattern.Cords; c++) n += pat.Paths[c].Count;
         foreach (var hw in pat.Hardware) n += hw.Path.Count;
@@ -403,7 +410,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             foreach (var nd in pat.Paths[c])
             {
                 _baseX[k] = nd.X; _baseY[k] = nd.Y; _nodeZ[k] = nd.Z; _nodeT[k] = nd.T;
-                _nodeW[k] = CordR; tone[k] = t;
+                _nodeW[k] = _cordR; tone[k] = t;
                 k++;
             }
         }
@@ -494,7 +501,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             int s = _cordStart[c], cnt = _cordCount[c], fr = _fringeAt[c];
             for (int i = s; i < s + cnt && i < fr; i++)
             {
-                _curX[i] = _baseX[i] + theta * (SinnetPattern.BarY - _baseY[i]);
+                _curX[i] = _baseX[i] + theta * (_barY - _baseY[i]);
                 _curY[i] = _baseY[i];
             }
         }
@@ -538,7 +545,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         if (_stage == 0)
         {
             _tieY -= dt * 0.42f;   // the hands work down the panel
-            if (_tieY < SinnetPattern.BottomY - 0.10f) { _stage = 1; _stageT = 0; }
+            if (_tieY < _bottomY - 0.10f) { _stage = 1; _stageT = 0; }
         }
         else if (_stage == 1)
         {
@@ -626,7 +633,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         var sp = new SinnetParams
         {
             Res = new Vector2(ctx.Width, ctx.Height),
-            CordRadius = CordR,
+            CordRadius = _cordR,
             QuadS = QuadScale,
             Palette = (uint)_palette,
             Material = (uint)_material,
@@ -637,7 +644,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             TieY = _tieY,
             Fade = _fade,
             Time = t,
-            CapY = -0.905f,
+            CapY = _bottomY - 0.105f,
             CapHalfX = 0.042f * _capAspect,
             CapHalfY = 0.042f,
             CapAlpha = _capAlpha,
