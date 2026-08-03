@@ -28,7 +28,8 @@ static class Program
         string palette = args.Length >= 3 ? args[2] : "Linen";
         string material = args.Length >= 4 ? args[3] : "Jute";
         string reading = args.Length >= 5 ? args[4] : "Material";
-        string outDir = args.Length >= 6 ? args[5] : @"d:\kallista\captures";
+        double density = args.Length >= 6 && double.TryParse(args[5], out var dv) ? dv : 0.55;
+        string outDir = args.Length >= 7 ? args[6] : @"d:\kallista\captures";
         Directory.CreateDirectory(outDir);
         string log = Path.Combine(outDir, "_sinnet.log");
 
@@ -39,6 +40,7 @@ static class Program
             Configure(sketch, "Palette", palette);
             Configure(sketch, "Material", material);
             Configure(sketch, "Reading", reading);
+            ((IConfigurableSketch)sketch).Sliders.First(s => s.Name == "Density").OnChanged?.Invoke(density);
 
             var host = new D3D11SketchHost(sketch) { Dock = DockStyle.Fill };
             var form = new Form
@@ -61,7 +63,7 @@ static class Program
             {
                 if (nextShot < shots.Length && f.FrameCount >= shots[nextShot])
                 {
-                    string path = Path.Combine(outDir, $"sinnet_{pattern.ToLowerInvariant()}_{palette.ToLowerInvariant()}_{reading.ToLowerInvariant()}_{shots[nextShot]:0000}.png");
+                    string path = Path.Combine(outDir, $"sinnet_{pattern.ToLowerInvariant()}_{palette.ToLowerInvariant()}_d{density:0.00}_{shots[nextShot]:0000}.png");
                     host.RequestScreenshot(path);
                     nextShot++;
                 }

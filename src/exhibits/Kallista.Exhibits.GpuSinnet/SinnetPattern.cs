@@ -82,15 +82,16 @@ public sealed class SinnetPattern
         {
             int cord = _slotCord[slot];
             float x = SlotX(slot);
-            // the fold over the bar, then a short splay down to the working slot
+            // the pair folds around the bar: the turn sits behind it, the ends come down in front
             float xin = SlotX((slot & 1) == 0 ? slot + 1 : slot - 1);
             float xm = (x + xin) * 0.5f;
-            Emit(cord, xm, BarY + 0.030f, 0.6f);
-            Emit(cord, xm + (x - xm) * 0.35f, BarY + 0.012f, 0.9f);
-            Emit(cord, x, BarY - 0.030f, 0.3f);
-            Emit(cord, x, BarY - 0.060f, 0.0f);
+            Emit(cord, xm, BarY + 0.022f, -0.6f);
+            Emit(cord, xm + (x - xm) * 0.30f, BarY + 0.004f, -0.5f);
+            Emit(cord, xm + (x - xm) * 0.72f, BarY - 0.020f, 1.0f);
+            Emit(cord, x, BarY - 0.044f, 0.5f);
+            Emit(cord, x, BarY - 0.070f, 0.0f);
         }
-        _y = BarY - 0.060f;
+        _y = BarY - 0.070f;
     }
 
     /// <summary>Run every cord straight down by h (used for gaps between bands).</summary>
@@ -188,15 +189,17 @@ public sealed class SinnetPattern
         _twist[cr] += knots * 0.5f;
     }
 
-    /// <summary>A row of square knots on groups of four starting at the given slot offset.</summary>
-    public void SquareRow(int offset)
+    /// <summary>A row of square knots on groups of four, tying only within [lo,hi].</summary>
+    public void SquareRow(int offset, int lo = 0, int hi = Cords - 1)
     {
         float yTop = _y;
-        for (int s = offset; s + 3 < Cords; s += 4) SquareKnot(s, yTop, KnotH);
-        // cords not caught by a knot in this row simply carry on down
         var knotted = new bool[Cords];
         for (int s = offset; s + 3 < Cords; s += 4)
+        {
+            if (s < lo || s + 3 > hi) continue;
+            SquareKnot(s, yTop, KnotH);
             for (int j = 0; j < 4; j++) knotted[s + j] = true;
+        }
         for (int slot = 0; slot < Cords; slot++)
         {
             if (knotted[slot]) continue;
@@ -206,24 +209,88 @@ public sealed class SinnetPattern
     }
 
     /// <summary>Alternating square knots — the classic net, each row offset by two slots.</summary>
-    public void Net(int rows)
+    public void Net(int rows, float gap = 0.075f, int lo = 0, int hi = Cords - 1)
     {
         Recipe.Add($"net×{rows}");
         for (int r = 0; r < rows; r++)
         {
-            SquareRow((r & 1) == 0 ? 0 : 2);
-            Straight(0.075f, 2);
+            SquareRow((r & 1) == 0 ? 0 : 2, lo, hi);
+            Straight(gap, 2);
         }
     }
 
     /// <summary>Columns of half knots — rotation accumulates and the sinnets wind into helices.</summary>
-    public void Spiral(int knots)
+    public void Spiral(int knots, int lo = 0, int hi = Cords - 1)
     {
         Recipe.Add($"spiral×{knots}");
         float yTop = _y;
-        for (int s = 0; s + 3 < Cords; s += 4) SpiralSinnet(s, yTop, knots);
-        _y = yTop - knots * HalfH;
+        float h = knots * HalfH;
+        var spun = new bool[Cords];
+        for (int s = 0; s + 3 < Cords; s += 4)
+        {
+            if (s < lo || s + 3 > hi) continue;
+            SpiralSinnet(s, yTop, knots);
+            for (int j = 0; j < 4; j++) spun[s + j] = true;
+        }
+        int steps = Math.Max(2, knots);
+        for (int slot = 0; slot < Cords; slot++)
+        {
+            if (spun[slot]) continue;
+            for (int k = 1; k <= steps; k++) Emit(_slotCord[slot], SlotX(slot), yTop - h * k / steps, 0f);
+        }
+        _y = yTop - h;
     }
+
+    /// <summary>
+    /// A gathering knot: a run of cords is drawn into a tight bundle, bound with a wrapped coil,
+    /// and let out again below. This is the knot that pulls an open composition together.
+    /// </summary>
+    public void Gather(int lo, int hi, float h = 0.20f)
+    {
+        Recipe.Add($"gather[{lo}..{hi}]");
+        float yTop = _y;
+        float xlo = SlotX(lo), xhi = SlotX(hi);
+        float cx = (xlo + xhi) * 0.5f;
+        int wrapper = _slotCord[lo];
+        int turns = 5;
+
+        const int Steps = 26;
+        for (int k = 1; k <= Steps; k++)
+        {
+            float t = k / (float)Steps;
+            // draw in, hold bound, then let out
+            float conv = t < 0.30f ? Smooth(t / 0.30f) * 0.88f
+                       : (t < 0.70f ? 0.88f : 0.88f * (1f - Smooth((t - 0.70f) / 0.30f)));
+            float y = yTop - h * t;
+            float bundleR = (xhi - xlo) * 0.5f * (1f - conv) + 0.016f;
+
+            for (int slot = 0; slot < Cords; slot++)
+            {
+                int cord = _slotCord[slot];
+                if (slot < lo || slot > hi) { Emit(cord, SlotX(slot), y, 0f); continue; }
+                if (cord == wrapper) continue;
+                float x = SlotX(slot);
+                Emit(cord, x + (cx - x) * conv, y, -0.3f);
+            }
+
+            // the wrapping cord binds the bundle with a few tight turns
+            if (t >= 0.30f && t <= 0.70f)
+            {
+                float u = (t - 0.30f) / 0.40f;
+                float phi = u * turns * MathF.PI * 2f;
+                EmitT(wrapper, cx + (bundleR + 0.004f) * MathF.Cos(phi), y, MathF.Sin(phi) * 1.1f, _twist[wrapper] + u * turns);
+            }
+            else
+            {
+                float x = SlotX(lo);
+                Emit(wrapper, x + (cx - x) * conv, y, 0.2f);
+            }
+        }
+        _twist[wrapper] += turns;
+        _y = yTop - h;
+    }
+
+    private static float Smooth(float t) { t = Math.Clamp(t, 0f, 1f); return t * t * (3f - 2f * t); }
 
     /// <summary>
     /// A band of diagonal double half hitches. One cord from each half is pulled across as the
@@ -314,13 +381,13 @@ public sealed class SinnetPattern
         Chevron(false);
     }
 
-    /// <summary>A single dense row of square knots — a bar that divides the composition.</summary>
-    public void Bar()
+    /// <summary>Two dense square-knot rows — a bar that divides the composition.</summary>
+    public void Bar(int lo = 0, int hi = Cords - 1)
     {
         Recipe.Add("bar");
-        SquareRow(0);
+        SquareRow(0, lo, hi);
         Straight(0.018f, 1);
-        SquareRow(2);
+        SquareRow(2, lo, hi);
     }
 
     /// <summary>Cut the free cords loose below the last knot; they hang and sway from here.</summary>

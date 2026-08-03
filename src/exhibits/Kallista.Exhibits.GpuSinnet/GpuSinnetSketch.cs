@@ -36,6 +36,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     private int _palette;
     private int _material;
     private int _reading;
+    private float _density = 0.55f;
     private float _exposure = 1.15f;
 
     public IReadOnlyList<SketchOption> Options => new[]
@@ -48,6 +49,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
 
     public IReadOnlyList<SketchSlider> Sliders => new[]
     {
+        new SketchSlider { Name = "Density", Min = 0.0, Max = 1.0, Default = 0.55, Format = "0.00", OnChanged = v => { _density = (float)v; _needRetie = true; } },
         new SketchSlider { Name = "Exposure", Min = 0.4, Max = 2.5, Default = 1.15, Format = "0.00", OnChanged = v => _exposure = (float)v },
     };
 
@@ -284,21 +286,44 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         {
             // compose bands until the budget is spent, always leaving room to hang a fringe
             const float FringeRoom = -0.34f;
-            int last = -1, guard = 0;
-            while (pat.Y > FringeRoom && guard++ < 8)
+            const int N = SinnetPattern.Cords;
+            float d = _density;
+            int lo = 0, hi = N - 1, last = -1, guard = 0;
+            bool haveRegion = false;
+
+            while (pat.Y > FringeRoom && guard++ < 12)
             {
+                // Dense work runs the full width; open work gathers into a few groups and
+                // leaves the rest as bare cord. Holding a region across bands makes a cluster.
+                if (!haveRegion || _rng.NextDouble() > 0.45)
+                {
+                    if (_rng.NextDouble() < d * 0.85f + 0.10f) { lo = 0; hi = N - 1; }
+                    else
+                    {
+                        int groups = 1 + _rng.Next(1 + (int)(d * 4f));
+                        int span = Math.Min(groups * 4, N);
+                        int start = _rng.Next((N - span) / 4 + 1) * 4;
+                        lo = start; hi = start + span - 1;
+                    }
+                    haveRegion = true;
+                }
+                bool full = lo == 0 && hi == N - 1;
+
                 int pick;
-                do { pick = _rng.Next(5); } while (pick == last);
+                do { pick = _rng.Next(full ? 6 : 4); } while (pick == last);
                 last = pick;
                 switch (pick)
                 {
-                    case 0: pat.Net(2 + _rng.Next(2)); break;
-                    case 1: pat.Spiral(6 + _rng.Next(6)); break;
-                    case 2: pat.Chevron(_rng.NextDouble() < 0.5); break;
-                    case 3: pat.Diamond(_rng.NextDouble() < 0.7); break;
-                    default: pat.Bar(); break;
+                    case 0: pat.Net(1 + _rng.Next(1 + (int)(d * 3f)), Lerp(0.11f, 0.055f, d), lo, hi); break;
+                    case 1: pat.Spiral(5 + _rng.Next(8), lo, hi); break;
+                    case 2: pat.Bar(lo, hi); break;
+                    case 3: pat.Gather(lo, hi, Lerp(0.24f, 0.15f, d)); break;
+                    case 4: pat.Chevron(_rng.NextDouble() < 0.5); break;
+                    default: pat.Diamond(_rng.NextDouble() < 0.7); break;
                 }
-                pat.Straight(0.030f);
+
+                // long quiet runs of bare cord in open compositions
+                pat.Straight(Lerp(0.24f, 0.030f, d) * (0.55f + (float)_rng.NextDouble() * 0.9f));
             }
         }
         else
@@ -314,7 +339,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
                     case 3: pat.Chevron(guard % 2 == 1); break;
                     default: pat.Diamond(true); break;
                 }
-                pat.Straight(0.030f);
+                pat.Straight(Lerp(0.14f, 0.030f, _density));
             }
         }
         pat.Fringe(_rng.Next(4));
@@ -327,6 +352,8 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         _fade = 1f;
         _sway = 0; _swayV = 0;
     }
+
+    private static float Lerp(float a, float b, float t) => a + (b - a) * Math.Clamp(t, 0f, 1f);
 
     private void Flatten(SinnetPattern pat)
     {
@@ -772,13 +799,13 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
                             out float specPow, out float specAmt, out float edge)
         {
             if (m == 1)        // yarn: soft, light, a dense halo of fibres
-            { plies = 2.0; plyPitch = 42.0; grain = 0.07; fuzzLen = 1.05; fuzzAmt = 0.40; fuzzDens = 190.0; specPow = 5.0;  specAmt = 0.05; edge = 0.55; }
+            { plies = 2.0; plyPitch = 128.0; grain = 0.07; fuzzLen = 1.05; fuzzAmt = 0.40; fuzzDens = 190.0; specPow = 5.0;  specAmt = 0.05; edge = 0.55; }
             else if (m == 2)   // cotton rope: three plies, mild nap, gentle sheen
-            { plies = 3.0; plyPitch = 74.0; grain = 0.05; fuzzLen = 0.34; fuzzAmt = 0.18; fuzzDens = 120.0; specPow = 18.0; specAmt = 0.22; edge = 0.90; }
+            { plies = 3.0; plyPitch = 172.0; grain = 0.05; fuzzLen = 0.34; fuzzAmt = 0.18; fuzzDens = 120.0; specPow = 18.0; specAmt = 0.22; edge = 0.90; }
             else if (m == 3)   // silk: smooth, hard-edged, a bright band down its length
-            { plies = 2.0; plyPitch = 120.0; grain = 0.015; fuzzLen = 0.0; fuzzAmt = 0.0;  fuzzDens = 60.0;  specPow = 70.0; specAmt = 0.85; edge = 1.00; }
+            { plies = 2.0; plyPitch = 210.0; grain = 0.015; fuzzLen = 0.0; fuzzAmt = 0.0;  fuzzDens = 60.0;  specPow = 70.0; specAmt = 0.85; edge = 1.00; }
             else               // jute: dense, wiry, hard-spun, with the occasional stray strand
-            { plies = 3.0; plyPitch = 62.0; grain = 0.13; fuzzLen = 0.85; fuzzAmt = 0.20; fuzzDens = 55.0;  specPow = 9.0;  specAmt = 0.10; edge = 0.95; }
+            { plies = 3.0; plyPitch = 158.0; grain = 0.13; fuzzLen = 0.85; fuzzAmt = 0.20; fuzzDens = 55.0;  specPow = 9.0;  specAmt = 0.10; edge = 0.95; }
         }
 
         float3 twistRamp(float x)
@@ -873,14 +900,16 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
                 baseCol = lerp(baseCol, 0.30 + 0.70 * rgb, isWood > 0.5 ? 0.0 : 0.80);
             }
 
-            // the plies of the cord, spiralling around it, plus the fibre grain
+            // The plies spiralling around the cord. The across-cord term is deliberately under
+            // one full turn so it resolves as a groove rather than aliasing, and each cord gets
+            // its own phase so the twist does not line up into rows across the panel.
             float2 tang = ba / max(segLen, 1e-6);
             float2 perp = float2(-tang.y, tang.x);
             float csign = clamp(dot(dir, perp) * rc, -1.0, 1.0);
             float phi = asin(csign);
-            float ply = plies > 0.0 ? 0.5 + 0.5 * cos(phi * plies + arc * plyPitch) : 1.0;
+            float ply = plies > 0.0 ? 0.5 + 0.5 * cos(phi * plies * 0.42 + arc * plyPitch + tone * 43.0) : 1.0;
             float fib = h21(float2(floor(arc * 900.0), floor(csign * 3.0 + 4.0)));
-            float shade = (0.32 + 0.86 * diff) * lerp(0.90, 1.0, ply) * (1.0 - grain * fib);
+            float shade = (0.32 + 0.86 * diff) * lerp(0.93, 1.0, ply) * (1.0 - grain * fib);
 
             float dz = saturate(i.misc.x * 0.5 + 0.5);
             shade *= lerp(0.55, 1.0, dz);

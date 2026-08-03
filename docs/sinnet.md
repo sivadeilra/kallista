@@ -115,3 +115,31 @@ The `Reading` option shows the same panel three ways:
   object — and a memory the cord holds because of its topology, not because anything painted it.
 - **Cord** — each cord its own hue, so a single strand can be followed through the permutations.
 
+---
+
+## Third pass: density, and the use of empty space
+
+A sampler of knots is not a composition. What was missing was **negative space used
+deliberately** — long quiet runs of bare cord, then a cluster of knots that gathers everything.
+
+`Density` (0 open … 1 dense) drives three things at once:
+
+- **Region.** A band no longer has to span the full width. Open work ties one or two groups and
+  leaves the rest as straight cord; dense work runs edge to edge.
+- **Clustering.** The director holds the same region across consecutive bands about half the
+  time, which piles knots into one area and leaves the neighbouring cord quiet — so density
+  varies *across* the panel, not just down it.
+- **Interval.** The straight run between bands scales from a breath to a long silence.
+
+And a new motif for the phrase that prompted all this — *a small number of knots that pull the
+composition together*: the **Gather**. A run of cords is drawn into a tight bundle, bound with a
+wrapped coil of one of its own cords, and let out again below. At full width it cinches the
+whole piece to a waist; over four cords it is a small knot holding one quiet corner.
+
+Two things the open compositions exposed, both invisible while everything was dense: the lark's
+head was peaking *above* the bar (a picket fence) rather than folding around it, and the ply
+twist was phase-aligned across every cord, so the bands lined up into rows and read as dashes.
+Each cord now carries its own twist phase, and the across-cord term is kept under one full turn
+so it resolves as a groove instead of aliasing.
+
+
