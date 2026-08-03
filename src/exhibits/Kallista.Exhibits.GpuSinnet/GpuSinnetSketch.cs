@@ -80,7 +80,12 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     private int _segCount;
 
     private readonly float[] _gpu = new float[MaxSegments * 12];
-    private readonly Random _rng = new();
+    private readonly Random _master = new();
+    private int _panelSeed;
+    private int _forcedSeed = -1;
+
+    /// <summary>Reproduce one particular panel; every panel is identified by its seed.</summary>
+    public int ForcedSeed { get => _forcedSeed; set { _forcedSeed = value; _needRetie = true; } }
 
     private bool _needRetie = true;
     private int _stage;          // 0 tying, 1 hanging, 2 releasing
@@ -158,6 +163,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         CreateStates();
         CreateSizedResources(ctx);
         _diagPath = Environment.GetEnvironmentVariable("KALLISTA_SINNET_LOG");
+        if (int.TryParse(Environment.GetEnvironmentVariable("KALLISTA_SINNET_SEED"), out int s) && s >= 0) _forcedSeed = s;
         _needRetie = true;
     }
 
@@ -293,7 +299,9 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     /// <summary>Compose a panel, then lay out its cords for drawing.</summary>
     private void Tie()
     {
-        var pat = SinnetPattern.Compose(_rng, _density, _patternMode, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0), _archetype);
+        _panelSeed = _forcedSeed >= 0 ? _forcedSeed : _master.Next(1, int.MaxValue);
+        var rng = new Random(_panelSeed);
+        var pat = SinnetPattern.Compose(rng, _density, _patternMode, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0), _archetype);
         _recipe = string.Join(" · ", pat.Recipe);
         if (pat.Caption != _caption) { _caption = pat.Caption; BuildCaption(_caption); }
         _capAlpha = 0f;
@@ -315,7 +323,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
 
         using var probe = new System.Drawing.Bitmap(1, 1);
         using var gp = System.Drawing.Graphics.FromImage(probe);
-        using var font = new System.Drawing.Font("Georgia", 34f, System.Drawing.FontStyle.Italic, System.Drawing.GraphicsUnit.Pixel);
+        using var font = new System.Drawing.Font("Georgia", 46f, System.Drawing.FontStyle.Italic, System.Drawing.GraphicsUnit.Pixel);
         var m = gp.MeasureString(text, font);
         int w = Math.Max(8, (int)MathF.Ceiling(m.Width) + 20);
         int h = Math.Max(8, (int)MathF.Ceiling(m.Height) + 14);
@@ -553,7 +561,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         UpdateConstants(ctx, (float)frame.TotalSeconds);
 
         if (_diagPath != null && (++_diagFrame % 60 == 0))
-            File.AppendAllText(_diagPath, $"f={_diagFrame} stage={_stage} tieY={_tieY:0.00} segs={_segCount} nodes={_nodeCount} sway={_sway:0.000} recipe={_recipe}\n");
+            File.AppendAllText(_diagPath, $"f={_diagFrame} seed={_panelSeed} stage={_stage} tieY={_tieY:0.00} segs={_segCount} caption=\"{_caption}\" recipe={_recipe}\n");
 
         ID3D11Buffer* cb = _cb.Handle;
         _context.VSSetConstantBuffers(0, 1, &cb);
@@ -624,9 +632,9 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             TieY = _tieY,
             Fade = _fade,
             Time = t,
-            CapY = -0.90f,
-            CapHalfX = 0.030f * _capAspect,
-            CapHalfY = 0.030f,
+            CapY = -0.905f,
+            CapHalfX = 0.042f * _capAspect,
+            CapHalfY = 0.042f,
             CapAlpha = _capAlpha,
             Pad0 = 0,
         };
