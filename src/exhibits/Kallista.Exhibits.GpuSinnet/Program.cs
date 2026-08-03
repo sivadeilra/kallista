@@ -41,7 +41,7 @@ static class Program
             int arc = i % 6;
             try
             {
-                var pat = SinnetPattern.Compose(rng, d, mode, i % 3, arc);
+                var pat = SinnetPattern.Compose(rng, d, mode, i % 3, arc, i % 4);
                 int nodes = 0;
                 for (int c = 0; c < SinnetPattern.Cords; c++)
                 {
@@ -83,6 +83,7 @@ static class Program
             Configure(sketch, "Material", material);
             Configure(sketch, "Reading", reading);
             if (args.Length >= 8) Configure(sketch, "Scene", args[7]);
+            if (args.Length >= 9) Configure(sketch, "Mount", args[8]);
             ((IConfigurableSketch)sketch).Sliders.First(s => s.Name == "Density").OnChanged?.Invoke(density);
 
             var host = new D3D11SketchHost(sketch) { Dock = DockStyle.Fill };

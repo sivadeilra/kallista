@@ -11,6 +11,13 @@ public struct CordNode
     public CordNode(float x, float y, float z, float t) { X = x; Y = y; Z = z; T = t; }
 }
 
+/// <summary>A piece of hardware the cords hang from or pass over.</summary>
+public sealed class Woodwork
+{
+    public readonly List<CordNode> Path = new();
+    public float Radius = 0.028f;
+}
+
 public enum Band { Net, Spiral, ChevronDown, ChevronUp, Diamond, Bar }
 
 /// <summary>
@@ -40,6 +47,7 @@ public sealed class SinnetPattern
     /// <summary>Node index at which each cord stops being knotted and hangs free.</summary>
     public readonly int[] FringeStart = new int[Cords];
     public readonly List<string> Recipe = new();
+    public readonly List<Woodwork> Hardware = new();
 
     /// <summary>What the finished panel is called, once it has been tied.</summary>
     public string Caption = "";
@@ -125,23 +133,114 @@ public sealed class SinnetPattern
     private void EmitT(int cord, float x, float y, float z, float twist) => Paths[cord].Add(new CordNode(x, y, z, twist));
 
     /// <summary>Mount every pair of cords over the bar with a lark's head.</summary>
-    public void Mount()
+    public void Mount(int form = 0)
     {
-        _y = BarY;
+        float halfW = SlotX(Cords - 1) + 0.10f;
+        switch (form)
+        {
+            case 1: MountHoop(halfW); return;
+            case 2: MountTwinBars(halfW); return;
+        }
+
+        AddRod(-halfW, BarY, halfW, BarY, 0.028f);
+        for (int slot = 0; slot < Cords; slot++) LarksHead(slot, BarY);
+        _y = BarY - 0.070f;
+    }
+
+    private void AddRod(float x0, float y0, float x1, float y1, float r)
+    {
+        var w = new Woodwork { Radius = r };
+        for (int i = 0; i < 12; i++)
+        {
+            float u = i / 11f;
+            w.Path.Add(new CordNode(x0 + (x1 - x0) * u, y0 + (y1 - y0) * u, 0.45f, 0f));
+        }
+        Hardware.Add(w);
+    }
+
+    /// <summary>The fold around the bar: the turn sits behind it, the ends come down in front.</summary>
+    private void LarksHead(int slot, float top)
+    {
+        int cord = _slotCord[slot];
+        float x = SlotX(slot);
+        float xin = SlotX((slot & 1) == 0 ? slot + 1 : slot - 1);
+        float xm = (x + xin) * 0.5f;
+        Emit(cord, xm, top + 0.022f, -0.6f);
+        Emit(cord, xm + (x - xm) * 0.30f, top + 0.004f, -0.5f);
+        Emit(cord, xm + (x - xm) * 0.72f, top - 0.020f, 1.0f);
+        Emit(cord, x, top - 0.044f, 0.5f);
+    }
+
+    /// <summary>A ring the cords hang inside; the outer cords start far lower than the centre.</summary>
+    private void MountHoop(float halfW)
+    {
+        const float R = 0.78f;
+        float cy = BarY - R;
+        // the cords hang from the top of the ring and fall in front of its lower arc, so the
+        // upper arc sits in front (hiding each lark's head) and the lower arc behind
+        for (int half = 0; half < 2; half++)
+        {
+            var arcPath = new Woodwork { Radius = 0.020f };
+            float a0 = half == 0 ? 0f : MathF.PI;
+            for (int i = 0; i <= 40; i++)
+            {
+                float a = a0 + i / 40f * MathF.PI;
+                arcPath.Path.Add(new CordNode(R * MathF.Cos(a), cy + R * MathF.Sin(a), half == 0 ? 0.45f : -0.9f, 0f));
+            }
+            Hardware.Add(arcPath);
+        }
+
+        float lowest = float.MaxValue;
         for (int slot = 0; slot < Cords; slot++)
         {
-            int cord = _slotCord[slot];
             float x = SlotX(slot);
-            // the pair folds around the bar: the turn sits behind it, the ends come down in front
-            float xin = SlotX((slot & 1) == 0 ? slot + 1 : slot - 1);
-            float xm = (x + xin) * 0.5f;
-            Emit(cord, xm, BarY + 0.022f, -0.6f);
-            Emit(cord, xm + (x - xm) * 0.30f, BarY + 0.004f, -0.5f);
-            Emit(cord, xm + (x - xm) * 0.72f, BarY - 0.020f, 1.0f);
-            Emit(cord, x, BarY - 0.044f, 0.5f);
-            Emit(cord, x, BarY - 0.070f, 0.0f);
+            float top = cy + MathF.Sqrt(MathF.Max(0f, R * R - x * x));
+            LarksHead(slot, top);
+            lowest = MathF.Min(lowest, top - 0.044f);
         }
-        _y = BarY - 0.070f;
+        // run every cord down to a common line so the first band can be level
+        for (int slot = 0; slot < Cords; slot++)
+            Emit(_slotCord[slot], SlotX(slot), lowest - 0.030f, 0f);
+        _y = lowest - 0.030f;
+    }
+
+    /// <summary>Two rods at different heights, parted at the centre.</summary>
+    private void MountTwinBars(float halfW)
+    {
+        float drop = 0.055f + (float)_rng.NextDouble() * 0.05f;
+        bool leftHigh = _rng.NextDouble() < 0.5;
+        float yL = leftHigh ? BarY : BarY - drop;
+        float yR = leftHigh ? BarY - drop : BarY;
+        AddRod(-halfW, yL, -0.03f, yL, 0.026f);
+        AddRod(0.03f, yR, halfW, yR, 0.026f);
+
+        int mid = Cords / 2;
+        float lowest = float.MaxValue;
+        for (int slot = 0; slot < Cords; slot++)
+        {
+            float top = slot < mid ? yL : yR;
+            LarksHead(slot, top);
+            lowest = MathF.Min(lowest, top - 0.044f);
+        }
+        for (int slot = 0; slot < Cords; slot++)
+            Emit(_slotCord[slot], SlotX(slot), lowest - 0.030f, 0f);
+        _y = lowest - 0.030f;
+    }
+
+    /// <summary>A rod set into the middle of the work; the cords pass behind it.</summary>
+    public void Dowel()
+    {
+        Recipe.Add("dowel");
+        float halfW = SlotX(Cords - 1) + 0.075f;
+        float y = _y - 0.030f;
+        var w = new Woodwork { Radius = 0.024f };
+        for (int i = 0; i < 12; i++)
+        {
+            float u = i / 11f;
+            w.Path.Add(new CordNode(-halfW + 2f * halfW * u, y, 1.6f, 0f));
+        }
+        Hardware.Add(w);
+        Straight(0.060f, 2);
     }
 
     /// <summary>Run every cord straight down by h (used for gaps between bands).</summary>
@@ -442,12 +541,19 @@ public sealed class SinnetPattern
     /// secondary one, held in a relationship the archetype names. The archetype fixes who is
     /// above, who is wider, how far apart they stand, and what passes between them.
     /// </summary>
-    public static SinnetPattern Compose(Random rng, float density, int patternMode, int dyeMode, int archetype = 0)
+    public static SinnetPattern Compose(Random rng, float density, int patternMode, int dyeMode, int archetype = 0, int mount = 0)
     {
         var pat = new SinnetPattern(rng, dyeMode);
-        pat.Mount();
-        pat.Straight(0.030f);
         float d = Math.Clamp(density, 0f, 1f);
+        var arc = archetype == 0 ? 1 + rng.Next(5) : archetype;
+
+        // the hardware can echo the scene: a ring encloses, two parted rods suit two subjects
+        int form = mount > 0 ? mount - 1
+                 : arc == 5 && rng.NextDouble() < 0.55 ? 1
+                 : arc == 2 && rng.NextDouble() < 0.50 ? 2
+                 : rng.NextDouble() < 0.20 ? 1 + rng.Next(2) : 0;
+        pat.Mount(form);
+        pat.Straight(0.030f);
 
         if (patternMode != 0)
         {
@@ -468,7 +574,6 @@ public sealed class SinnetPattern
             return pat;
         }
 
-        var arc = archetype == 0 ? 1 + rng.Next(5) : archetype;
         int cut;
         switch (arc)
         {
@@ -501,6 +606,7 @@ public sealed class SinnetPattern
                 pat.Recipe.Add("warrior");
                 var kept = Mask((8, 15));
                 pat.TieMass(rng, kept, 2, d, 0.40f);
+                if (rng.NextDouble() < 0.30 && pat.Room(0.30f) > 0.12f) pat.Dowel();
                 pat.Silence(Lerp(0.16f, 0.07f, d));
                 if (pat.Room(0.12f) > 0.18f) pat.Gather(4, 19, 0.19f);          // the shield
                 cut = 2;
@@ -523,6 +629,7 @@ public sealed class SinnetPattern
                 var king = Mask((4, 19));
                 var supplicant = rng.NextDouble() < 0.5 ? Mask((0, 7)) : Mask((16, 23));
                 pat.TieMass(rng, king, 3, d, 0.52f);
+                if (rng.NextDouble() < 0.30 && pat.Room(0.34f) > 0.12f) pat.Dowel();
                 pat.Silence(Lerp(0.30f, 0.16f, d));
                 pat.TieMass(rng, supplicant, 1, d, 0.12f);
                 cut = 0;
