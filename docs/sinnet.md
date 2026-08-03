@@ -142,4 +142,33 @@ twist was phase-aligned across every cord, so the bands lined up into rows and r
 Each cord now carries its own twist phase, and the across-cord term is kept under one full turn
 so it resolves as a groove instead of aliasing.
 
+---
+
+## Fourth pass: the scene
+
+Density gave the panel light and shade, but a single dense cluster in a quiet field is still a
+**still life**. The curator pointed at film: a scene usually has a dominant subject *and* a
+secondary one, and the two are in dialogue. Supplicant and king. Two lovers. Quest-giver and
+adventurer. Warrior and protected. Mother and child.
+
+The archetypes are not decoration — they are a precise vocabulary for **how the asymmetry
+works**, and each translates into spatial grammar a hanging panel can actually speak:
+
+| Scene | The grammar |
+|---|---|
+| **King** | dominant high, wide, formal; secondary small, low, off to one side — the distance itself is the deference |
+| **Lovers** | two near-equal masses at the same height, mirrored, a charged gap between, joined below |
+| **Quest** | above and below, overlapping — and something passes down between them |
+| **Warrior** | one spans *wider* than the other and sits beneath it, bearing the weight |
+| **Mother** | not adjacent but **enclosing** — the small one held inside the large one |
+
+To say any of this the bands had to stop working on a single range and take a **slot mask**, so
+two subjects can exist side by side at the same height.
+
+The one that justifies the whole idea is **Quest**, where the gift is literal: the giver's mass
+contains a spiral, and cords that pass through it carry accumulated twist down into the
+adventurer's cluster. In the *Twist* reading you watch the inheritance descend. The archetype
+isn't illustrated — it is structural.
+
+
 

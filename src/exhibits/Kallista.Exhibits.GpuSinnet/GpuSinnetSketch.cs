@@ -31,16 +31,19 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     private static readonly string[] PaletteNames = { "Linen", "Jute", "Indigo", "Rose" };
     private static readonly string[] MaterialNames = { "Jute", "Yarn", "Cotton", "Silk" };
     private static readonly string[] ReadingNames = { "Material", "Twist", "Cord" };
+    private static readonly string[] ArchetypeNames = { "Auto", "King", "Lovers", "Quest", "Warrior", "Mother" };
 
     private int _patternMode;
     private int _palette;
     private int _material;
     private int _reading;
+    private int _archetype;
     private float _density = 0.55f;
     private float _exposure = 1.15f;
 
     public IReadOnlyList<SketchOption> Options => new[]
     {
+        new SketchOption { Name = "Scene", Choices = ArchetypeNames, DefaultIndex = 0, OnSelected = i => { _archetype = i; _needRetie = true; } },
         new SketchOption { Name = "Pattern", Choices = PatternNames, DefaultIndex = 0, OnSelected = i => { _patternMode = i; _needRetie = true; } },
         new SketchOption { Name = "Material", Choices = MaterialNames, DefaultIndex = 0, OnSelected = i => _material = i },
         new SketchOption { Name = "Palette", Choices = PaletteNames, DefaultIndex = 0, OnSelected = i => { _palette = i; _needRetie = true; } },
@@ -278,7 +281,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     /// <summary>Compose a panel, then lay out its cords for drawing.</summary>
     private void Tie()
     {
-        var pat = SinnetPattern.Compose(_rng, _density, _patternMode, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0));
+        var pat = SinnetPattern.Compose(_rng, _density, _patternMode, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0), _archetype);
         _recipe = string.Join(" · ", pat.Recipe);
 
         Flatten(pat);

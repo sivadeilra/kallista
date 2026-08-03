@@ -38,9 +38,10 @@ static class Program
         {
             float d = (i % 101) / 100f;
             int mode = i % 5;
+            int arc = i % 6;
             try
             {
-                var pat = SinnetPattern.Compose(rng, d, mode, i % 3);
+                var pat = SinnetPattern.Compose(rng, d, mode, i % 3, arc);
                 int nodes = 0;
                 for (int c = 0; c < SinnetPattern.Cords; c++)
                 {
@@ -55,7 +56,7 @@ static class Program
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"FAIL at iter {i} density {d:0.00} mode {mode}: {ex.GetType().Name}: {ex.Message}");
+                Console.WriteLine($"FAIL at iter {i} density {d:0.00} mode {mode} scene {arc}: {ex.GetType().Name}: {ex.Message}");
                 return;
             }
         }
@@ -81,6 +82,7 @@ static class Program
             Configure(sketch, "Palette", palette);
             Configure(sketch, "Material", material);
             Configure(sketch, "Reading", reading);
+            if (args.Length >= 8) Configure(sketch, "Scene", args[7]);
             ((IConfigurableSketch)sketch).Sliders.First(s => s.Name == "Density").OnChanged?.Invoke(density);
 
             var host = new D3D11SketchHost(sketch) { Dock = DockStyle.Fill };

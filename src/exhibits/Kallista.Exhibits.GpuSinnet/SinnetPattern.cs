@@ -191,14 +191,25 @@ public sealed class SinnetPattern
         _twist[cr] += knots * 0.5f;
     }
 
-    /// <summary>A row of square knots on groups of four, tying only within [lo,hi].</summary>
-    public void SquareRow(int offset, int lo = 0, int hi = Cords - 1)
+    /// <summary>Slots a band is allowed to work on. A group is tied only if all four are free.</summary>
+    public static bool[] Mask(params (int lo, int hi)[] runs)
+    {
+        var m = new bool[Cords];
+        foreach (var (lo, hi) in runs)
+            for (int i = Math.Max(0, lo); i <= Math.Min(Cords - 1, hi); i++) m[i] = true;
+        return m;
+    }
+
+    public static bool[] MaskAll() => Mask((0, Cords - 1));
+
+    /// <summary>A row of square knots on groups of four, tying only where the mask allows.</summary>
+    public void SquareRow(int offset, bool[] active)
     {
         float yTop = _y;
         var knotted = new bool[Cords];
         for (int s = offset; s + 3 < Cords; s += 4)
         {
-            if (s < lo || s + 3 > hi) continue;
+            if (!(active[s] && active[s + 1] && active[s + 2] && active[s + 3])) continue;
             SquareKnot(s, yTop, KnotH);
             for (int j = 0; j < 4; j++) knotted[s + j] = true;
         }
@@ -211,18 +222,20 @@ public sealed class SinnetPattern
     }
 
     /// <summary>Alternating square knots — the classic net, each row offset by two slots.</summary>
-    public void Net(int rows, float gap = 0.075f, int lo = 0, int hi = Cords - 1)
+    public void Net(int rows, float gap, bool[] active)
     {
         Recipe.Add($"net×{rows}");
         for (int r = 0; r < rows; r++)
         {
-            SquareRow((r & 1) == 0 ? 0 : 2, lo, hi);
+            SquareRow((r & 1) == 0 ? 0 : 2, active);
             Straight(gap, 2);
         }
     }
 
+    public void Net(int rows, float gap = 0.075f) => Net(rows, gap, MaskAll());
+
     /// <summary>Columns of half knots — rotation accumulates and the sinnets wind into helices.</summary>
-    public void Spiral(int knots, int lo = 0, int hi = Cords - 1)
+    public void Spiral(int knots, bool[] active)
     {
         Recipe.Add($"spiral×{knots}");
         float yTop = _y;
@@ -230,7 +243,7 @@ public sealed class SinnetPattern
         var spun = new bool[Cords];
         for (int s = 0; s + 3 < Cords; s += 4)
         {
-            if (s < lo || s + 3 > hi) continue;
+            if (!(active[s] && active[s + 1] && active[s + 2] && active[s + 3])) continue;
             SpiralSinnet(s, yTop, knots);
             for (int j = 0; j < 4; j++) spun[s + j] = true;
         }
@@ -242,6 +255,8 @@ public sealed class SinnetPattern
         }
         _y = yTop - h;
     }
+
+    public void Spiral(int knots) => Spiral(knots, MaskAll());
 
     /// <summary>
     /// A gathering knot: a run of cords is drawn into a tight bundle, bound with a wrapped coil,
@@ -296,77 +311,99 @@ public sealed class SinnetPattern
 
     private static float Lerp(float a, float b, float t) => a + (b - a) * Math.Clamp(t, 0f, 1f);
 
+    private int _lastPick = -1;
+
+    private float Room(float reserve) => _y - (BottomY + reserve);
+
+    private static (int lo, int hi) Extent(bool[] m)
+    {
+        int lo = -1, hi = -1;
+        for (int i = 0; i < Cords; i++) if (m[i]) { if (lo < 0) lo = i; hi = i; }
+        return lo < 0 ? (0, Cords - 1) : (lo, hi);
+    }
+
+    private static int Runs(bool[] m)
+    {
+        int n = 0;
+        for (int i = 0; i < Cords; i++) if (m[i] && (i == 0 || !m[i - 1])) n++;
+        return n;
+    }
+
+    private static bool IsFull(bool[] m)
+    {
+        for (int i = 0; i < Cords; i++) if (!m[i]) return false;
+        return true;
+    }
+
+    /// <summary>Tie one motif that fits the room left, within the given slots.</summary>
+    private void BandIn(Random rng, bool[] mask, float d, float room)
+    {
+        bool full = IsFull(mask);
+        bool contiguous = Runs(mask) == 1;
+        var (lo, hi) = Extent(mask);
+        float netGap = Lerp(0.11f, 0.055f, d);
+
+        Span<int> fits = stackalloc int[6];
+        int n = 0;
+        fits[n++] = 0;
+        if (room > HalfH * 4f) fits[n++] = 1;
+        if (room > KnotH * 2f + 0.05f) fits[n++] = 2;
+        if (contiguous && room > 0.14f) fits[n++] = 3;
+        if (full && room > 0.20f) fits[n++] = 4;
+        if (full && room > 0.48f) fits[n++] = 5;
+
+        int pick, tries = 0;
+        do { pick = fits[rng.Next(n)]; } while (n > 1 && pick == _lastPick && tries++ < 4);
+        _lastPick = pick;
+
+        switch (pick)
+        {
+            case 0:
+                int maxRows = Math.Max(1, (int)(room / (KnotH + netGap)));
+                Net(Math.Min(1 + rng.Next(1 + (int)(d * 3f)), maxRows), netGap, mask);
+                break;
+            case 1:
+                int maxKnots = Math.Max(3, (int)(room / HalfH));
+                Spiral(Math.Min(5 + rng.Next(8), maxKnots), mask);
+                break;
+            case 2: Bar(mask); break;
+            case 3: Gather(lo, hi, MathF.Min(Lerp(0.24f, 0.15f, d), room)); break;
+            case 4: Chevron(rng.NextDouble() < 0.5); break;
+            default: Diamond(rng.NextDouble() < 0.7); break;
+        }
+    }
+
+    /// <summary>Build up one subject: several bands worked in the same slots.</summary>
+    private void TieMass(Random rng, bool[] mask, int bands, float d, float reserve)
+    {
+        for (int i = 0; i < bands; i++)
+        {
+            float room = Room(reserve);
+            if (room < 0.12f) return;
+            BandIn(rng, mask, d, room);
+            Straight(MathF.Min(Lerp(0.10f, 0.035f, d), MathF.Max(0f, Room(reserve))), 2);
+        }
+    }
+
+    private void Silence(float h) => Straight(MathF.Min(h, MathF.Max(0f, Room(0.14f))), 3);
+
     /// <summary>
-    /// The director. Composes bands against a height budget: dense work runs the full width,
-    /// open work clusters into a few groups and leaves long quiet runs of bare cord between.
+    /// The director. A panel is not a stack of bands but a scene: a dominant subject and a
+    /// secondary one, held in a relationship the archetype names. The archetype fixes who is
+    /// above, who is wider, how far apart they stand, and what passes between them.
     /// </summary>
-    public static SinnetPattern Compose(Random rng, float density, int patternMode, int dyeMode)
+    public static SinnetPattern Compose(Random rng, float density, int patternMode, int dyeMode, int archetype = 0)
     {
         var pat = new SinnetPattern(rng, dyeMode);
         pat.Mount();
         pat.Straight(0.030f);
-
         float d = Math.Clamp(density, 0f, 1f);
-        const float Hem = BottomY + 0.26f;
-        int lo = 0, hi = Cords - 1, last = -1, guard = 0;
-        bool haveRegion = false;
 
-        while (guard++ < 12)
+        if (patternMode != 0)
         {
-            float room = pat.Y - Hem;
-            if (room < 0.10f) break;
-
-            if (patternMode == 0)
+            int guard = 0;
+            while (guard++ < 8 && pat.Room(0.26f) >= 0.42f)
             {
-                // Holding a region across bands piles knots into one area and leaves its
-                // neighbours quiet, so density varies across the panel as well as down it.
-                if (!haveRegion || rng.NextDouble() > 0.45)
-                {
-                    if (rng.NextDouble() < d * 0.85f + 0.10f) { lo = 0; hi = Cords - 1; }
-                    else
-                    {
-                        int groups = 1 + rng.Next(1 + (int)(d * 4f));
-                        int span = Math.Min(groups * 4, Cords);
-                        int start = rng.Next((Cords - span) / 4 + 1) * 4;
-                        lo = start; hi = start + span - 1;
-                    }
-                    haveRegion = true;
-                }
-                bool full = lo == 0 && hi == Cords - 1;
-
-                // Only offer motifs that fit in the room left, and size them to it.
-                float netGap = Lerp(0.11f, 0.055f, d);
-                Span<int> fits = stackalloc int[6];
-                int nFits = 0;
-                fits[nFits++] = 0;                                   // net: always fits, one row
-                if (room > HalfH * 4f) fits[nFits++] = 1;             // spiral
-                if (room > KnotH * 2f + 0.05f) fits[nFits++] = 2;     // bar
-                if (room > 0.14f) fits[nFits++] = 3;                  // gather
-                if (full && room > 0.20f) fits[nFits++] = 4;          // chevron
-                if (full && room > 0.48f) fits[nFits++] = 5;          // diamond
-
-                int pick, tries = 0;
-                do { pick = fits[rng.Next(nFits)]; } while (nFits > 1 && pick == last && tries++ < 4);
-                last = pick;
-                switch (pick)
-                {
-                    case 0:
-                        int maxRows = Math.Max(1, (int)(room / (KnotH + netGap)));
-                        pat.Net(Math.Min(1 + rng.Next(1 + (int)(d * 3f)), maxRows), netGap, lo, hi);
-                        break;
-                    case 1:
-                        int maxKnots = Math.Max(3, (int)(room / HalfH));
-                        pat.Spiral(Math.Min(5 + rng.Next(8), maxKnots), lo, hi);
-                        break;
-                    case 2: pat.Bar(lo, hi); break;
-                    case 3: pat.Gather(lo, hi, MathF.Min(Lerp(0.24f, 0.15f, d), room)); break;
-                    case 4: pat.Chevron(rng.NextDouble() < 0.5); break;
-                    default: pat.Diamond(rng.NextDouble() < 0.7); break;
-                }
-            }
-            else
-            {
-                if (room < 0.42f) break;
                 switch (patternMode)
                 {
                     case 1: pat.Net(3); break;
@@ -374,13 +411,75 @@ public sealed class SinnetPattern
                     case 3: pat.Chevron((guard & 1) == 1); break;
                     default: pat.Diamond(true); break;
                 }
+                pat.Straight(Lerp(0.14f, 0.030f, d));
             }
-
-            float gap = Lerp(0.24f, 0.030f, d) * (0.55f + (float)rng.NextDouble() * 0.9f);
-            pat.Straight(MathF.Min(gap, MathF.Max(0f, pat.Y - (BottomY + 0.22f))));
+            pat.Fringe(rng.Next(4));
+            return pat;
         }
 
-        pat.Fringe(rng.Next(4));
+        var arc = archetype == 0 ? 1 + rng.Next(5) : archetype;
+        int cut;
+        switch (arc)
+        {
+            case 2:   // Lovers: two equal masses side by side, mirrored, joined below
+            {
+                pat.Recipe.Add("lovers");
+                var pair = Mask((0, 7), (16, 23));
+                pat.TieMass(rng, pair, 3, d, 0.34f);
+                pat.Silence(Lerp(0.14f, 0.06f, d));
+                if (pat.Room(0.12f) > 0.16f) pat.Gather(0, Cords - 1, 0.17f);   // the joining
+                cut = 1;
+                break;
+            }
+            case 3:   // Quest-giver and adventurer: the gift descends, and it is the twist itself
+            {
+                pat.Recipe.Add("quest");
+                var giver = Mask((0, 15));
+                var heir = Mask((8, 15));
+                int knots = Math.Min(10, Math.Max(4, (int)(pat.Room(0.60f) / HalfH)));
+                if (knots >= 4) pat.Spiral(knots, giver);
+                pat.Silence(Lerp(0.16f, 0.07f, d));
+                pat.TieMass(rng, giver, 1, d, 0.46f);
+                pat.Silence(Lerp(0.26f, 0.13f, d));
+                pat.TieMass(rng, heir, 1, d, 0.12f);
+                cut = 3;
+                break;
+            }
+            case 4:   // Warrior and protected: the small one above, the wide one beneath, bearing
+            {
+                pat.Recipe.Add("warrior");
+                var kept = Mask((8, 15));
+                pat.TieMass(rng, kept, 2, d, 0.40f);
+                pat.Silence(Lerp(0.16f, 0.07f, d));
+                if (pat.Room(0.12f) > 0.18f) pat.Gather(4, 19, 0.19f);          // the shield
+                cut = 2;
+                break;
+            }
+            case 5:   // Mother and child: not adjacent but enclosing
+            {
+                pat.Recipe.Add("mother");
+                pat.Silence(Lerp(0.12f, 0.05f, d));
+                if (pat.Room(0.20f) > 0.46f) pat.Diamond(true, Mask((8, 15)));
+                else pat.TieMass(rng, MaskAll(), 1, d, 0.20f);
+                pat.Silence(Lerp(0.16f, 0.07f, d));
+                pat.TieMass(rng, Mask((8, 15)), 1, d, 0.12f);
+                cut = 3;
+                break;
+            }
+            default:  // Supplicant and king: the distance between them is the deference
+            {
+                pat.Recipe.Add("king");
+                var king = Mask((4, 19));
+                var supplicant = rng.NextDouble() < 0.5 ? Mask((0, 7)) : Mask((16, 23));
+                pat.TieMass(rng, king, 3, d, 0.52f);
+                pat.Silence(Lerp(0.30f, 0.16f, d));
+                pat.TieMass(rng, supplicant, 1, d, 0.12f);
+                cut = 0;
+                break;
+            }
+        }
+
+        pat.Fringe(cut);
         return pat;
     }
 
@@ -449,37 +548,26 @@ public sealed class SinnetPattern
     }
 
     /// <summary>A chevron and its mirror: a permutation followed by its inverse, enclosing a diamond.</summary>
-    public void Diamond(bool withCentre)
+    public void Diamond(bool withCentre, bool[]? child = null)
     {
         Recipe.Add("diamond");
         Chevron(true);
         if (withCentre)
         {
             Straight(0.022f, 1);
-            int c = Cords / 2;
-            float yTop = _y;
-            for (int s = c - 2; s + 3 < c + 2; s += 4) SquareKnot(s, yTop, KnotH);
-            var tied = new bool[Cords];
-            for (int s = c - 2; s + 3 < c + 2; s += 4)
-                for (int j = 0; j < 4; j++) tied[s + j] = true;
-            for (int slot = 0; slot < Cords; slot++)
-            {
-                if (tied[slot]) continue;
-                for (int k = 1; k <= 3; k++) Emit(_slotCord[slot], SlotX(slot), yTop - KnotH * k / 3f, 0f);
-            }
-            _y = yTop - KnotH;
+            SquareRow(0, child ?? Mask((Cords / 2 - 2, Cords / 2 + 1)));
             Straight(0.022f, 1);
         }
         Chevron(false);
     }
 
     /// <summary>Two dense square-knot rows — a bar that divides the composition.</summary>
-    public void Bar(int lo = 0, int hi = Cords - 1)
+    public void Bar(bool[] active)
     {
         Recipe.Add("bar");
-        SquareRow(0, lo, hi);
+        SquareRow(0, active);
         Straight(0.018f, 1);
-        SquareRow(2, lo, hi);
+        SquareRow(2, active);
     }
 
     /// <summary>Cut the free cords loose below the last knot; they hang and sway from here.</summary>
