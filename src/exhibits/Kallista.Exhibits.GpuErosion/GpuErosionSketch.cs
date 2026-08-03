@@ -53,6 +53,7 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
     private float _strata = 1.0f;
     private float _relief = 1.0f;
     private float _exposure = 1.0f;
+    private float _seaSwing = 1.0f;
     private int _reading;
     private int _palette;
     private int _land;
@@ -132,6 +133,7 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
         new SketchSlider { Name = "Deposit", Min = 0, Max = 1.0, Default = 0.30, Format = "0.00", OnChanged = v => _deposit = (float)v },
         new SketchSlider { Name = "Evaporate", Min = 0.01, Max = 0.20, Default = 0.055, Format = "0.000", OnChanged = v => _evap = (float)v },
         new SketchSlider { Name = "Uplift", Min = 0, Max = 2.0, Default = 0.55, Format = "0.00", OnChanged = v => _uplift = (float)v },
+        new SketchSlider { Name = "Sea", Min = 0, Max = 2.0, Default = 1.0, Format = "0.00", OnChanged = v => _seaSwing = (float)v },
         new SketchSlider { Name = "Strata", Min = 0.2, Max = 4.0, Default = 1.0, Format = "0.00", OnChanged = v => _strata = (float)v },
         new SketchSlider { Name = "Relief", Min = 0.3, Max = 3.0, Default = 1.0, Format = "0.00", OnChanged = v => _relief = (float)v },
         new SketchSlider { Name = "Exposure", Min = 0.2, Max = 3.0, Default = 1.0, Format = "0.00", OnChanged = v => _exposure = (float)v },
@@ -170,7 +172,7 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
 
         public uint Land;
         public float Creep;
-        public float Pad1;
+        public float SeaLevel;
         public float Pad2;
     }
 
@@ -432,8 +434,8 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
             BloomThreshold = 0.75f,
             Talus = 0.32f,
             Land = (uint)_land,
-            Creep = 0.030f,
-            Pad1 = 0,
+            Creep = 0.022f,
+            SeaLevel = SeaLevelAt((float)_simTime),
             Pad2 = 0,
         };
 
@@ -441,6 +443,25 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_cb.Handle, 0, Map.WriteDiscard, 0, ref mapped));
         *(SimParams*)mapped.PData = sp;
         _context.Unmap((ID3D11Resource*)_cb.Handle, 0);
+    }
+
+    /// <summary>
+    /// Where the sea stands. Long still stands separated by comparatively quick
+    /// moves, because a shoreline that drifts continuously leaves no mark: it is
+    /// the standing still that cuts a terrace, and the moving that abandons it.
+    /// </summary>
+    private float SeaLevelAt(float t)
+    {
+        float saw = (t / 430f) % 1f;
+        float high = 1f - Smoothstep(0.30f, 0.56f, saw);
+        high = MathF.Max(high, Smoothstep(0.79f, 0.97f, saw));
+        return 1.5f + 21f * high * _seaSwing;
+    }
+
+    private static float Smoothstep(float a, float b, float x)
+    {
+        float t = Math.Clamp((x - a) / (b - a), 0f, 1f);
+        return t * t * (3f - 2f * t);
     }
 
     private void SetViewport(int w, int h)
@@ -575,7 +596,7 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
 
             uint Land;
             float Creep;
-            float Pad1;
+            float SeaLevel;
             float Pad2;
         };
 
@@ -682,11 +703,12 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
             return SrcState.Load(int3(clampCell(c), 0));
         }
 
-        // Outside the domain is open sea: a long way down, and holding no water.
-        // That is what lets the rivers drain instead of ponding at the border.
+        // Outside the domain is the open sea. This is the whole reason the rivers
+        // cut at all: they are not falling to nothing, they are falling to a level,
+        // and it is the sea that sets it.
         float surfaceOutside(int2 c)
         {
-            if (!inGrid(c)) return -60.0;
+            if (!inGrid(c)) return SeaLevel;
             float4 s = SrcState.Load(int3(c, 0));
             return s.x + s.y;
         }
@@ -755,6 +777,9 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
             float lift = Uplift * Dt * saturate(baseShape(p) / 60.0);
             s.x += lift;
             RefH[id.xy] = RefH[id.xy] + lift;
+
+            // Anything lower than the sea is under it.
+            s.y = max(s.y, max(SeaLevel - s.x, 0.0));
 
             DstState[id.xy] = s;
         }
@@ -861,6 +886,11 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
                 s.z -= amt;
             }
 
+            // Water can only hold so much. Left unbounded, a cell accumulates load
+            // without limit and then meets deep water, where its capacity falls to
+            // nothing, and puts the whole of it down in one place as a tower.
+            s.z = min(s.z, 2.5);
+
             // The land's record of the water: raised wherever it actually runs — not
             // merely where it is damp, or everything would be remembered and nothing
             // recalled — and let go of slowly enough that courses the river has
@@ -915,17 +945,38 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
             float give = 0.0;
             float take = 0.0;
             float around = 0.0;
+            float aroundZ = 0.0;
+            float aroundW = 0.0;
             int2 offs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
             [unroll] for (int k = 0; k < 4; k++)
             {
-                float hn = stateAt(c + offs[k]).x;
-                around += hn * 0.20;
-                give += max(0.0, (hc - hn) - rest);
-                take += max(0.0, (hn - hc) - rest);
+                float4 n = stateAt(c + offs[k]);
+                around += n.x * 0.20;
+                aroundZ += n.z * 0.20;
+                aroundW += n.y * 0.20;
+                give += max(0.0, (hc - n.x) - rest);
+                take += max(0.0, (n.x - hc) - rest);
             }
             int2 diag[4] = { int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
             [unroll] for (int k2 = 0; k2 < 4; k2++)
-                around += stateAt(c + diag[k2]).x * 0.05;
+            {
+                float4 n = stateAt(c + diag[k2]);
+                around += n.x * 0.05;
+                aroundZ += n.z * 0.05;
+                aroundW += n.y * 0.05;
+            }
+
+            // Load spreads sideways as well as travelling. Without this the
+            // suspended rock runs in single-cell threads along whichever grid axis
+            // the flow has locked onto, and every one of them builds a ridge.
+            s.z = lerp(s.z, aroundZ, 0.34);
+
+            // And so does the water. A pipe model exchanges volume between columns
+            // but never momentum between neighbouring streams, so nothing in it
+            // objects to a river one cell wide running straight down the pixels.
+            // Real water leans on the water beside it. This is that lean, and it is
+            // isotropic on purpose, because the grid is not.
+            s.y = lerp(s.y, aroundW, 0.18);
 
             s.x = max(hc + (take - give) * Talus * 0.25 + (around - hc) * Creep, 0.0);
 
@@ -1098,6 +1149,14 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
 
                 // A whisper of the abandoned channels, damp in the shade.
                 col += rock * saturate(s.w) * 0.05;
+
+                // The waterline. It is worth marking because it moves: everything
+                // above it is being taken apart and everything below is being
+                // buried, and which of those a place is doing changes with the sea.
+                float3 soft2, mid2, hard2, wtint;
+                rockColours(Palette, soft2, mid2, hard2, wtint);
+                float band = smoothstep(1.8, 0.0, abs(h - SeaLevel));
+                col += band * wtint * 0.30 * lerp(0.4, 1.0, ao);
             }
 
             if (Reading == 0 || Reading == 2)
@@ -1110,8 +1169,9 @@ public sealed unsafe class GpuErosionSketch : IGpuSketch, IConfigurableSketch
                 if (cover > 0.001)
                 {
                     float speed = length(vel);
-                    float3 body = lerp(wcol * 1.35, wcol * 0.45, saturate(w * 9.0));
-                    float foam = saturate(speed * 0.10 - 0.30);
+                    float sea = saturate((SeaLevel - h) * 0.9);   // 0 river, 1 open water
+                    float3 body = lerp(wcol * 1.35, wcol * 0.34, saturate(w * 9.0));
+                    float foam = saturate(speed * 0.10 - 0.30) * (1.0 - sea);
 
                     // The surface of the water, sloped in BOTH directions. Leaving
                     // one of them at zero gives every column the same highlight all
