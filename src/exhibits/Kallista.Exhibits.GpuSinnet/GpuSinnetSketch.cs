@@ -275,74 +275,10 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
 
     // ---- Composition ----
 
-    /// <summary>Compose a panel: mount, a few bands chosen so no motif repeats, then fringe.</summary>
+    /// <summary>Compose a panel, then lay out its cords for drawing.</summary>
     private void Tie()
     {
-        var pat = new SinnetPattern(_rng, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0));
-        pat.Mount();
-        pat.Straight(0.030f);
-
-        if (_patternMode == 0)
-        {
-            // compose bands until the budget is spent, always leaving room to hang a fringe
-            const float FringeRoom = -0.34f;
-            const int N = SinnetPattern.Cords;
-            float d = _density;
-            int lo = 0, hi = N - 1, last = -1, guard = 0;
-            bool haveRegion = false;
-
-            while (pat.Y > FringeRoom && guard++ < 12)
-            {
-                // Dense work runs the full width; open work gathers into a few groups and
-                // leaves the rest as bare cord. Holding a region across bands makes a cluster.
-                if (!haveRegion || _rng.NextDouble() > 0.45)
-                {
-                    if (_rng.NextDouble() < d * 0.85f + 0.10f) { lo = 0; hi = N - 1; }
-                    else
-                    {
-                        int groups = 1 + _rng.Next(1 + (int)(d * 4f));
-                        int span = Math.Min(groups * 4, N);
-                        int start = _rng.Next((N - span) / 4 + 1) * 4;
-                        lo = start; hi = start + span - 1;
-                    }
-                    haveRegion = true;
-                }
-                bool full = lo == 0 && hi == N - 1;
-
-                int pick;
-                do { pick = _rng.Next(full ? 6 : 4); } while (pick == last);
-                last = pick;
-                switch (pick)
-                {
-                    case 0: pat.Net(1 + _rng.Next(1 + (int)(d * 3f)), Lerp(0.11f, 0.055f, d), lo, hi); break;
-                    case 1: pat.Spiral(5 + _rng.Next(8), lo, hi); break;
-                    case 2: pat.Bar(lo, hi); break;
-                    case 3: pat.Gather(lo, hi, Lerp(0.24f, 0.15f, d)); break;
-                    case 4: pat.Chevron(_rng.NextDouble() < 0.5); break;
-                    default: pat.Diamond(_rng.NextDouble() < 0.7); break;
-                }
-
-                // long quiet runs of bare cord in open compositions
-                pat.Straight(Lerp(0.24f, 0.030f, d) * (0.55f + (float)_rng.NextDouble() * 0.9f));
-            }
-        }
-        else
-        {
-            const float FringeRoom = -0.34f;
-            int guard = 0;
-            while (pat.Y > FringeRoom && guard++ < 8)
-            {
-                switch (_patternMode)
-                {
-                    case 1: pat.Net(3); break;
-                    case 2: pat.Spiral(9); break;
-                    case 3: pat.Chevron(guard % 2 == 1); break;
-                    default: pat.Diamond(true); break;
-                }
-                pat.Straight(Lerp(0.14f, 0.030f, _density));
-            }
-        }
-        pat.Fringe(_rng.Next(4));
+        var pat = SinnetPattern.Compose(_rng, _density, _patternMode, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0));
         _recipe = string.Join(" · ", pat.Recipe);
 
         Flatten(pat);

@@ -97,6 +97,8 @@ public sealed class SinnetPattern
     /// <summary>Run every cord straight down by h (used for gaps between bands).</summary>
     public void Straight(float h, int steps = 2)
     {
+        h = MathF.Max(0f, h);
+        if (h <= 1e-5f) return;
         for (int s = 1; s <= steps; s++)
         {
             float y = _y - h * s / steps;
@@ -292,6 +294,96 @@ public sealed class SinnetPattern
 
     private static float Smooth(float t) { t = Math.Clamp(t, 0f, 1f); return t * t * (3f - 2f * t); }
 
+    private static float Lerp(float a, float b, float t) => a + (b - a) * Math.Clamp(t, 0f, 1f);
+
+    /// <summary>
+    /// The director. Composes bands against a height budget: dense work runs the full width,
+    /// open work clusters into a few groups and leaves long quiet runs of bare cord between.
+    /// </summary>
+    public static SinnetPattern Compose(Random rng, float density, int patternMode, int dyeMode)
+    {
+        var pat = new SinnetPattern(rng, dyeMode);
+        pat.Mount();
+        pat.Straight(0.030f);
+
+        float d = Math.Clamp(density, 0f, 1f);
+        const float Hem = BottomY + 0.26f;
+        int lo = 0, hi = Cords - 1, last = -1, guard = 0;
+        bool haveRegion = false;
+
+        while (guard++ < 12)
+        {
+            float room = pat.Y - Hem;
+            if (room < 0.10f) break;
+
+            if (patternMode == 0)
+            {
+                // Holding a region across bands piles knots into one area and leaves its
+                // neighbours quiet, so density varies across the panel as well as down it.
+                if (!haveRegion || rng.NextDouble() > 0.45)
+                {
+                    if (rng.NextDouble() < d * 0.85f + 0.10f) { lo = 0; hi = Cords - 1; }
+                    else
+                    {
+                        int groups = 1 + rng.Next(1 + (int)(d * 4f));
+                        int span = Math.Min(groups * 4, Cords);
+                        int start = rng.Next((Cords - span) / 4 + 1) * 4;
+                        lo = start; hi = start + span - 1;
+                    }
+                    haveRegion = true;
+                }
+                bool full = lo == 0 && hi == Cords - 1;
+
+                // Only offer motifs that fit in the room left, and size them to it.
+                float netGap = Lerp(0.11f, 0.055f, d);
+                Span<int> fits = stackalloc int[6];
+                int nFits = 0;
+                fits[nFits++] = 0;                                   // net: always fits, one row
+                if (room > HalfH * 4f) fits[nFits++] = 1;             // spiral
+                if (room > KnotH * 2f + 0.05f) fits[nFits++] = 2;     // bar
+                if (room > 0.14f) fits[nFits++] = 3;                  // gather
+                if (full && room > 0.20f) fits[nFits++] = 4;          // chevron
+                if (full && room > 0.48f) fits[nFits++] = 5;          // diamond
+
+                int pick, tries = 0;
+                do { pick = fits[rng.Next(nFits)]; } while (nFits > 1 && pick == last && tries++ < 4);
+                last = pick;
+                switch (pick)
+                {
+                    case 0:
+                        int maxRows = Math.Max(1, (int)(room / (KnotH + netGap)));
+                        pat.Net(Math.Min(1 + rng.Next(1 + (int)(d * 3f)), maxRows), netGap, lo, hi);
+                        break;
+                    case 1:
+                        int maxKnots = Math.Max(3, (int)(room / HalfH));
+                        pat.Spiral(Math.Min(5 + rng.Next(8), maxKnots), lo, hi);
+                        break;
+                    case 2: pat.Bar(lo, hi); break;
+                    case 3: pat.Gather(lo, hi, MathF.Min(Lerp(0.24f, 0.15f, d), room)); break;
+                    case 4: pat.Chevron(rng.NextDouble() < 0.5); break;
+                    default: pat.Diamond(rng.NextDouble() < 0.7); break;
+                }
+            }
+            else
+            {
+                if (room < 0.42f) break;
+                switch (patternMode)
+                {
+                    case 1: pat.Net(3); break;
+                    case 2: pat.Spiral(9); break;
+                    case 3: pat.Chevron((guard & 1) == 1); break;
+                    default: pat.Diamond(true); break;
+                }
+            }
+
+            float gap = Lerp(0.24f, 0.030f, d) * (0.55f + (float)rng.NextDouble() * 0.9f);
+            pat.Straight(MathF.Min(gap, MathF.Max(0f, pat.Y - (BottomY + 0.22f))));
+        }
+
+        pat.Fringe(rng.Next(4));
+        return pat;
+    }
+
     /// <summary>
     /// A band of diagonal double half hitches. One cord from each half is pulled across as the
     /// holding cord and every cord it meets is hitched onto it, which rotates the slots of that
@@ -408,7 +500,8 @@ public sealed class SinnetPattern
                 3 => 0.55f + MathF.Sin(u * MathF.PI) * 0.55f,       // arc
                 _ => 1f,                                            // straight
             };
-            float len = Math.Clamp((_y - BottomY) * shape, 0.06f, _y - BottomY);
+            float avail = MathF.Max(0.06f, _y - BottomY);
+            float len = Math.Clamp(avail * shape, 0.06f, avail);
             int steps = Math.Max(6, (int)(len / 0.022f));
             float curl = ((float)_rng.NextDouble() - 0.5f) * 0.5f;
             for (int k = 1; k <= steps; k++)

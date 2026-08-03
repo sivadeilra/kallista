@@ -18,7 +18,48 @@ static class Program
             return;
         }
 
+        if (args.Length >= 1 && args[0] == "--stress")
+        {
+            RunStress(args);
+            return;
+        }
+
         Application.Run(new GpuSketchForm(new GpuSinnetSketch()));
+    }
+
+    /// <summary>Compose many panels across the whole density range, with no GPU involved.</summary>
+    static void RunStress(string[] args)
+    {
+        int iters = args.Length >= 2 && int.TryParse(args[1], out var n) ? n : 4000;
+        var rng = new Random(12345);
+        int worst = 0;
+        float lowestY = 0f;
+        for (int i = 0; i < iters; i++)
+        {
+            float d = (i % 101) / 100f;
+            int mode = i % 5;
+            try
+            {
+                var pat = SinnetPattern.Compose(rng, d, mode, i % 3);
+                int nodes = 0;
+                for (int c = 0; c < SinnetPattern.Cords; c++)
+                {
+                    nodes += pat.Paths[c].Count;
+                    foreach (var nd in pat.Paths[c])
+                    {
+                        if (float.IsNaN(nd.X) || float.IsNaN(nd.Y)) throw new Exception($"NaN node on cord {c}");
+                        if (nd.Y < lowestY) lowestY = nd.Y;
+                    }
+                }
+                if (nodes > worst) worst = nodes;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"FAIL at iter {i} density {d:0.00} mode {mode}: {ex.GetType().Name}: {ex.Message}");
+                return;
+            }
+        }
+        Console.WriteLine($"OK {iters} compositions, max nodes {worst}, lowest y {lowestY:0.000}");
     }
 
     /// <summary>Headless capture harness. Usage: --capture &lt;pattern&gt; [palette] [material] [reading] [outDir].</summary>
