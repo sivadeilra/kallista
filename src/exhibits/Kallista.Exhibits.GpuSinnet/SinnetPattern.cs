@@ -28,7 +28,7 @@ public sealed class SinnetPattern
     public const int Cords = 24;
     public const float Dx = 0.052f;
     public const float BarY = 0.86f;
-    public const float BottomY = -0.94f;
+    public const float BottomY = -0.80f;
 
     private const float KnotH = 0.078f;      // vertical extent of one square knot
     private const float HalfH = 0.042f;      // one half knot of a spiral sinnet
@@ -40,6 +40,56 @@ public sealed class SinnetPattern
     /// <summary>Node index at which each cord stops being knotted and hangs free.</summary>
     public readonly int[] FringeStart = new int[Cords];
     public readonly List<string> Recipe = new();
+
+    /// <summary>What the finished panel is called, once it has been tied.</summary>
+    public string Caption = "";
+
+    // A scene is named, not described. Each archetype keeps its own pool of titles.
+    private static readonly string[][] Captions =
+    {
+        new[] // king
+        {
+            "A Man Beseeches His King",
+            "The King Receives and Hears",
+            "An Argument is Brought to Court",
+            "The Petition, Long Prepared",
+            "He Waits to be Recognised",
+            "The Distance a Request Must Travel",
+        },
+        new[] // lovers
+        {
+            "A Quarrel is Mended",
+            "Every Day a Delight",
+            "The Braid of Family",
+            "Two Who Arrived Separately",
+            "They Keep the Same Hours",
+            "What Was Divided is Bound",
+        },
+        new[] // quest
+        {
+            "An Inheritance of Turns",
+            "The Elder Parts With the Map",
+            "She is Told Where to Begin",
+            "What Was Carried, Handed Down",
+            "The Old Road is Given Away",
+        },
+        new[] // warrior
+        {
+            "One Stands Between",
+            "The Shield is Wider Than the Child",
+            "Nothing Passes Here",
+            "He Takes the Weight",
+            "The Watch is Kept Till Morning",
+        },
+        new[] // mother
+        {
+            "Held Within",
+            "She Makes a Room of Herself",
+            "Sleep Inside the Circle",
+            "The Small One, Enclosed",
+            "What Surrounds, Protects",
+        },
+    };
 
     private readonly int[] _slotCord = new int[Cords];   // which cord sits in each slot
     private readonly int[] _cordSlot = new int[Cords];
@@ -414,6 +464,7 @@ public sealed class SinnetPattern
                 pat.Straight(Lerp(0.14f, 0.030f, d));
             }
             pat.Fringe(rng.Next(4));
+            pat.Caption = "";
             return pat;
         }
 
@@ -480,6 +531,7 @@ public sealed class SinnetPattern
         }
 
         pat.Fringe(cut);
+        pat.Caption = Captions[Math.Clamp(arc - 1, 0, Captions.Length - 1)][rng.Next(Captions[Math.Clamp(arc - 1, 0, Captions.Length - 1)].Length)];
         return pat;
     }
 

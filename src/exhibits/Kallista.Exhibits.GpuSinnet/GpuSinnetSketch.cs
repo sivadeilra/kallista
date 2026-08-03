@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Kallista.Canvas;
 using Kallista.Gpu;
 using Silk.NET.Core.Native;
@@ -100,6 +101,12 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     private ComPtr<ID3D11PixelShader> _blurHPs;
     private ComPtr<ID3D11PixelShader> _blurVPs;
     private ComPtr<ID3D11PixelShader> _tonemapPs;
+    private ComPtr<ID3D11PixelShader> _captionPs;
+    private ComPtr<ID3D11Texture2D> _capTex;
+    private ComPtr<ID3D11ShaderResourceView> _capSrv;
+    private float _capAspect = 6f;
+    private float _capAlpha;
+    private string _caption = "";
     private ComPtr<ID3D11Buffer> _cb;
     private ComPtr<ID3D11Buffer> _segBuf;
     private ComPtr<ID3D11ShaderResourceView> _segSrv;
@@ -134,8 +141,11 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         public float TieY;
         public float Fade;
         public float Time;
+        public float CapY;
+        public float CapHalfX;
+        public float CapHalfY;
+        public float CapAlpha;
         public float Pad0;
-        public float Pad1;
     }
 
     public void Initialize(GpuContext ctx)
@@ -161,6 +171,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         byte[] blurHPs = ctx.Compile(ShaderSource, "BlurHPS", "ps_5_0");
         byte[] blurVPs = ctx.Compile(ShaderSource, "BlurVPS", "ps_5_0");
         byte[] tmPs = ctx.Compile(ShaderSource, "TonemapPS", "ps_5_0");
+        byte[] capPs = ctx.Compile(ShaderSource, "CaptionPS", "ps_5_0");
 
         fixed (byte* p = fsVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)fsVs.Length, (ID3D11ClassLinkage*)null, _fullscreenVs.GetAddressOf()));
         fixed (byte* p = cordVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)cordVs.Length, (ID3D11ClassLinkage*)null, _cordVs.GetAddressOf()));
@@ -170,6 +181,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         fixed (byte* p = blurHPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurHPs.Length, (ID3D11ClassLinkage*)null, _blurHPs.GetAddressOf()));
         fixed (byte* p = blurVPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)blurVPs.Length, (ID3D11ClassLinkage*)null, _blurVPs.GetAddressOf()));
         fixed (byte* p = tmPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)tmPs.Length, (ID3D11ClassLinkage*)null, _tonemapPs.GetAddressOf()));
+        fixed (byte* p = capPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)capPs.Length, (ID3D11ClassLinkage*)null, _captionPs.GetAddressOf()));
     }
 
     private void CreateConstantBuffer()
@@ -283,6 +295,8 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     {
         var pat = SinnetPattern.Compose(_rng, _density, _patternMode, _palette == 2 ? 1 : (_palette == 3 ? 2 : 0), _archetype);
         _recipe = string.Join(" · ", pat.Recipe);
+        if (pat.Caption != _caption) { _caption = pat.Caption; BuildCaption(_caption); }
+        _capAlpha = 0f;
 
         Flatten(pat);
         _stage = 0;
@@ -290,6 +304,60 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         _stageT = 0;
         _fade = 1f;
         _sway = 0; _swayV = 0;
+    }
+
+    /// <summary>Rasterise the placard once per panel; a few glyphs are not worth a font atlas.</summary>
+    private void BuildCaption(string text)
+    {
+        _capSrv.Dispose(); _capSrv = default;
+        _capTex.Dispose(); _capTex = default;
+        if (string.IsNullOrWhiteSpace(text)) return;
+
+        using var probe = new System.Drawing.Bitmap(1, 1);
+        using var gp = System.Drawing.Graphics.FromImage(probe);
+        using var font = new System.Drawing.Font("Georgia", 34f, System.Drawing.FontStyle.Italic, System.Drawing.GraphicsUnit.Pixel);
+        var m = gp.MeasureString(text, font);
+        int w = Math.Max(8, (int)MathF.Ceiling(m.Width) + 20);
+        int h = Math.Max(8, (int)MathF.Ceiling(m.Height) + 14);
+
+        using var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        {
+            g.Clear(System.Drawing.Color.Transparent);
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
+            g.DrawString(text, font, brush, 10, 7);
+        }
+
+        var rect = new System.Drawing.Rectangle(0, 0, w, h);
+        var data = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var pixels = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            Marshal.Copy(data.Scan0 + y * data.Stride, pixels, y * w * 4, w * 4);
+        bmp.UnlockBits(data);
+        // premultiply so it composites with the same blend state as the cords
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            float a = pixels[i + 3] / 255f;
+            pixels[i] = (byte)(pixels[i] * a);
+            pixels[i + 1] = (byte)(pixels[i + 1] * a);
+            pixels[i + 2] = (byte)(pixels[i + 2] * a);
+        }
+
+        var desc = new Texture2DDesc
+        {
+            Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
+            Format = Format.FormatB8G8R8A8Unorm, SampleDesc = new SampleDesc(1, 0),
+            Usage = Usage.Immutable, BindFlags = (uint)BindFlag.ShaderResource,
+        };
+        fixed (byte* p = pixels)
+        {
+            var init = new SubresourceData { PSysMem = p, SysMemPitch = (uint)(w * 4) };
+            SilkMarshal.ThrowHResult(_device.CreateTexture2D(&desc, &init, _capTex.GetAddressOf()));
+        }
+        SilkMarshal.ThrowHResult(_device.CreateShaderResourceView((ID3D11Resource*)_capTex.Handle, (ShaderResourceViewDesc*)null, _capSrv.GetAddressOf()));
+        _capAspect = w / (float)h;
     }
 
     private static float Lerp(float a, float b, float t) => a + (b - a) * Math.Clamp(t, 0f, 1f);
@@ -462,12 +530,15 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         else if (_stage == 1)
         {
             _stageT += dt;
+            // the piece is named once it is finished, not while it is being tied
+            _capAlpha = Math.Min(1f, _capAlpha + dt * 0.7f);
             if (_stageT > 14f) { _stage = 2; _stageT = 0; }
         }
         else
         {
             _stageT += dt;
             _fade = Math.Max(0f, 1f - _stageT * 0.7f);
+            _capAlpha = _fade;
             if (_fade <= 0.001f) _needRetie = true;
         }
     }
@@ -553,8 +624,11 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             TieY = _tieY,
             Fade = _fade,
             Time = t,
+            CapY = -0.90f,
+            CapHalfX = 0.030f * _capAspect,
+            CapHalfY = 0.030f,
+            CapAlpha = _capAlpha,
             Pad0 = 0,
-            Pad1 = 0,
         };
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_cb.Handle, 0, Map.WriteDiscard, 0, ref mapped));
@@ -602,6 +676,18 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         _context.Draw(3, 0);
         var nullSrvs = stackalloc ID3D11ShaderResourceView*[2] { null, null };
         _context.PSSetShaderResources(0, 2, nullSrvs);
+
+        if (_capAlpha > 0.002f && _capSrv.Handle != null)
+        {
+            _context.OMSetBlendState(_alphaBlend, (float*)null, 0xffffffff);
+            _context.PSSetShader(_captionPs, (ID3D11ClassInstance**)null, 0);
+            ID3D11ShaderResourceView* cap = _capSrv.Handle;
+            _context.PSSetShaderResources(2, 1, &cap);
+            _context.Draw(3, 0);
+            ID3D11ShaderResourceView* nullCap = null;
+            _context.PSSetShaderResources(2, 1, &nullCap);
+            _context.OMSetBlendState((ID3D11BlendState*)null, (float*)null, 0xffffffff);
+        }
     }
 
     public void PointerDown(float x, float y, int width, int height) => Push(x, width);
@@ -616,13 +702,14 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
 
     public void Dispose()
     {
+        _capSrv.Dispose(); _capTex.Dispose();
         DisposeTarget(ref _bloomTexB, ref _bloomRtvB, ref _bloomSrvB);
         DisposeTarget(ref _bloomTexA, ref _bloomRtvA, ref _bloomSrvA);
         DisposeTarget(ref _screenTex, ref _screenRtv, ref _screenSrv);
         _alphaBlend.Dispose(); _noCull.Dispose(); _clampSampler.Dispose();
         _segSrv.Dispose(); _segBuf.Dispose(); _cb.Dispose();
         _tonemapPs.Dispose(); _blurVPs.Dispose(); _blurHPs.Dispose(); _brightPs.Dispose();
-        _wallPs.Dispose(); _cordPs.Dispose(); _cordVs.Dispose(); _fullscreenVs.Dispose();
+        _wallPs.Dispose(); _captionPs.Dispose(); _cordPs.Dispose(); _cordVs.Dispose(); _fullscreenVs.Dispose();
     }
 
     private const string ShaderSource = """
@@ -640,13 +727,17 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             float TieY;
             float Fade;
             float Time;
+            float CapY;
+            float CapHalfX;
+            float CapHalfY;
+            float CapAlpha;
             float Pad0;
-            float Pad1;
         };
 
         Buffer<float4> Segs : register(t3);
         Texture2D Tex0 : register(t0);
         Texture2D Tex1 : register(t1);
+        Texture2D CapTex : register(t2);
         SamplerState Samp : register(s0);
 
         struct FSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -904,6 +995,17 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             float vig = smoothstep(0.98, 0.32, length(q));
             mapped *= lerp(0.72, 1.0, vig);
             return float4(mapped, 1.0);
+        }
+
+        // The placard, set below the hem once the panel is finished.
+        float4 CaptionPS(FSOut i) : SV_Target
+        {
+            float2 b = clipToBoard(i.uv);
+            float2 d = (b - float2(0.0, CapY)) / float2(CapHalfX, CapHalfY);
+            if (abs(d.x) > 1.0 || abs(d.y) > 1.0) discard;
+            float2 uv = float2(d.x * 0.5 + 0.5, 0.5 - d.y * 0.5);
+            float4 t = CapTex.SampleLevel(Samp, uv, 0);
+            return t * CapAlpha * float4(0.78, 0.73, 0.64, 0.88);
         }
         """;
 }
