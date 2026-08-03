@@ -3,11 +3,12 @@ using System.Collections.Generic;
 
 namespace Kallista.Exhibits.GpuSinnet;
 
-/// <summary>A knotted node on a cord: position plus a depth used to resolve over/under.</summary>
+/// <summary>A knotted node on a cord: position, a depth used to resolve over/under, and the
+/// rotation the cord has accumulated by this point (in turns).</summary>
 public struct CordNode
 {
-    public float X, Y, Z;
-    public CordNode(float x, float y, float z) { X = x; Y = y; Z = z; }
+    public float X, Y, Z, T;
+    public CordNode(float x, float y, float z, float t) { X = x; Y = y; Z = z; T = t; }
 }
 
 public enum Band { Net, Spiral, ChevronDown, ChevronUp, Diamond, Bar }
@@ -42,6 +43,7 @@ public sealed class SinnetPattern
 
     private readonly int[] _slotCord = new int[Cords];   // which cord sits in each slot
     private readonly int[] _cordSlot = new int[Cords];
+    private readonly float[] _twist = new float[Cords];  // turns accumulated so far, per cord
     private readonly Random _rng;
     private float _y;
 
@@ -68,7 +70,9 @@ public sealed class SinnetPattern
         }
     }
 
-    private void Emit(int cord, float x, float y, float z) => Paths[cord].Add(new CordNode(x, y, z));
+    private void Emit(int cord, float x, float y, float z) => Paths[cord].Add(new CordNode(x, y, z, _twist[cord]));
+
+    private void EmitT(int cord, float x, float y, float z, float twist) => Paths[cord].Add(new CordNode(x, y, z, twist));
 
     /// <summary>Mount every pair of cords over the bar with a lark's head.</summary>
     public void Mount()
@@ -134,8 +138,10 @@ public sealed class SinnetPattern
             else { xa = xr + (xl - xr) * e; xb = xl + (xr - xl) * e; }
             xa += (cx - xa) * conv * 0.58f;
             xb += (cx - xb) * conv * 0.58f;
-            Emit(cl, xa, y, t < 0.5f ? zf : zb);
-            Emit(cr, xb, y, t < 0.5f ? zb : zf);
+            // half a turn out and half a turn back: the twist cancels, which is why it lies flat
+            float bump = (t < 0.5f ? t : 1f - t) * 1.0f;
+            EmitT(cl, xa, y, t < 0.5f ? zf : zb, _twist[cl] + bump);
+            EmitT(cr, xb, y, t < 0.5f ? zb : zf, _twist[cr] - bump);
         }
     }
 
@@ -163,8 +169,10 @@ public sealed class SinnetPattern
             float phi = t * knots * MathF.PI;
             float ramp = MathF.Min(1f, MathF.Min(t, 1f - t) * 9f);   // ease in and out of the sinnet
             float r = radius * ramp;
-            Emit(cl, cx + r * MathF.Cos(phi), y, MathF.Sin(phi) * ramp);
-            Emit(cr, cx - r * MathF.Cos(phi), y, -MathF.Sin(phi) * ramp);
+            // nothing cancels here, so the rotation keeps adding up
+            float turns = t * knots * 0.5f;
+            EmitT(cl, cx + r * MathF.Cos(phi), y, MathF.Sin(phi) * ramp, _twist[cl] + turns);
+            EmitT(cr, cx - r * MathF.Cos(phi), y, -MathF.Sin(phi) * ramp, _twist[cr] + turns);
             // the fillers are the core the workers wrap around
             float pull = 0.30f + 0.55f * ramp;
             Emit(f1, xf1 + (cx - xf1) * pull, y, -0.25f);
@@ -176,6 +184,8 @@ public sealed class SinnetPattern
             _cordSlot[_slotCord[s]] = s;
             _cordSlot[_slotCord[s + 3]] = s + 3;
         }
+        _twist[cl] += knots * 0.5f;
+        _twist[cr] += knots * 0.5f;
     }
 
     /// <summary>A row of square knots on groups of four starting at the given slot offset.</summary>

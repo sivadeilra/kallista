@@ -66,3 +66,52 @@ twist — and painted **back to front**, so every crossing resolves its own over
 each cord drops a soft contact shadow on whatever lies behind it.
 
 Palettes: *Linen*, *Jute*, *Indigo* (dyed pairs), *Rose* (dyed edges).
+
+---
+
+## Second pass: material, and the cord path as an object
+
+The first cut drew each segment as its own quad with flat ends, so at a sharp angle the cords
+read as sticks cut and laid over each other. Cords are now **capsules**: the pixel shader takes
+the distance to the line segment, which gives hemispherical ends and, more importantly, a
+correct surface normal right through a join. Two follow-on subtleties were needed to stop a
+cord reading as a string of beads:
+
+- A segment's contact shadow and fuzz are cast **only alongside it**, never past its caps —
+  otherwise every node prints a tick on its own neighbour.
+- A segment keeps its start hemisphere but **drops its end cap**, so consecutive segments tile
+  exactly instead of double-covering, and the next segment's hemisphere forms the round join.
+  A cord's last segment ends flat, which is what a cut end looks like anyway.
+- The fibre pattern is measured along the cord's **rest** length, so it stays continuous where
+  the fringe stretches under tension.
+
+### Materials
+
+Cord is not one substance, so `Material` models the surface rather than the colour:
+
+| Material | Character |
+|---|---|
+| **Jute** | dense, wiry, hard-spun three-ply, coarse grain, sparse long **stray fibres** |
+| **Yarn** | soft and light, barely spun, a dense short **halo** of fibre, almost no specular |
+| **Cotton** | three-ply rope, mild nap, a gentle sheen |
+| **Silk** | smooth and hard-edged, a bright band running the length of the cord |
+
+Fuzz is one model with two readings: sparse and long is a stray strand, dense and short is a
+halo. Fibres forward-scatter, so fuzz is lit *brighter* than the cord it stands off from.
+
+### The path as a mathematical object
+
+Since the grammar knows the braid word, it knows exactly how much rotation each cord has
+accumulated at every point — so each node carries a **twist** value in turns. Square knots put
+a bump in it that cancels to zero; spiral sinnets add half a turn per knot and never give it
+back.
+
+The `Reading` option shows the same panel three ways:
+
+- **Material** — the cord as a physical object.
+- **Twist** — coloured by accumulated rotation: cool where it cancels, hot where it piles up.
+  Cords that pass through a spiral carry their twist *downward through every later band and into
+  the fringe*, while cords that never entered one stay cool. The braid word, read back off the
+  object — and a memory the cord holds because of its topology, not because anything painted it.
+- **Cord** — each cord its own hue, so a single strand can be followed through the permutations.
+

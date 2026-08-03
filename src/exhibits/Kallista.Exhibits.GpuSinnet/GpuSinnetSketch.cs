@@ -23,21 +23,27 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
 {
     private const int MaxSegments = 40000;
     private const float CordR = 0.0104f;
-    private const float ShadowScale = 2.3f;
+    private const float QuadScale = 2.9f;
 
     public string Title => "Kallista · Sinnet";
 
     private static readonly string[] PatternNames = { "Composed", "Net", "Spiral", "Chevron", "Diamond" };
     private static readonly string[] PaletteNames = { "Linen", "Jute", "Indigo", "Rose" };
+    private static readonly string[] MaterialNames = { "Jute", "Yarn", "Cotton", "Silk" };
+    private static readonly string[] ReadingNames = { "Material", "Twist", "Cord" };
 
     private int _patternMode;
     private int _palette;
+    private int _material;
+    private int _reading;
     private float _exposure = 1.15f;
 
     public IReadOnlyList<SketchOption> Options => new[]
     {
         new SketchOption { Name = "Pattern", Choices = PatternNames, DefaultIndex = 0, OnSelected = i => { _patternMode = i; _needRetie = true; } },
+        new SketchOption { Name = "Material", Choices = MaterialNames, DefaultIndex = 0, OnSelected = i => _material = i },
         new SketchOption { Name = "Palette", Choices = PaletteNames, DefaultIndex = 0, OnSelected = i => { _palette = i; _needRetie = true; } },
+        new SketchOption { Name = "Reading", Choices = ReadingNames, DefaultIndex = 0, OnSelected = i => _reading = i },
     };
 
     public IReadOnlyList<SketchSlider> Sliders => new[]
@@ -49,6 +55,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     private float[] _baseX = Array.Empty<float>();
     private float[] _baseY = Array.Empty<float>();
     private float[] _nodeZ = Array.Empty<float>();
+    private float[] _nodeT = Array.Empty<float>();
     private float[] _curX = Array.Empty<float>();
     private float[] _curY = Array.Empty<float>();
     private float[] _prevX = Array.Empty<float>();
@@ -66,7 +73,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     private float[] _segWidth = Array.Empty<float>();
     private int _segCount;
 
-    private readonly float[] _gpu = new float[MaxSegments * 8];
+    private readonly float[] _gpu = new float[MaxSegments * 12];
     private readonly Random _rng = new();
 
     private bool _needRetie = true;
@@ -112,8 +119,10 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     {
         public Vector2 Res;
         public float CordRadius;
-        public float ShadowS;
+        public float QuadS;
         public uint Palette;
+        public uint Material;
+        public uint Reading;
         public float Exposure;
         public float BloomStrength;
         public float BloomThreshold;
@@ -121,6 +130,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         public float Fade;
         public float Time;
         public float Pad0;
+        public float Pad1;
     }
 
     public void Initialize(GpuContext ctx)
@@ -173,7 +183,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
     {
         var desc = new BufferDesc
         {
-            ByteWidth = (uint)(MaxSegments * 32),
+            ByteWidth = (uint)(MaxSegments * 48),
             Usage = Usage.Dynamic,
             BindFlags = (uint)BindFlag.ShaderResource,
             CPUAccessFlags = (uint)CpuAccessFlag.Write,
@@ -185,7 +195,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             ViewDimension = D3DSrvDimension.D3D11SrvDimensionBuffer,
         };
         srv.Anonymous.Buffer.FirstElement = 0;
-        srv.Anonymous.Buffer.NumElements = MaxSegments * 2;
+        srv.Anonymous.Buffer.NumElements = MaxSegments * 3;
         SilkMarshal.ThrowHResult(_device.CreateShaderResourceView((ID3D11Resource*)_segBuf.Handle, &srv, _segSrv.GetAddressOf()));
     }
 
@@ -327,6 +337,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         int total = n + BarNodes;
 
         Array.Resize(ref _baseX, total); Array.Resize(ref _baseY, total); Array.Resize(ref _nodeZ, total);
+        Array.Resize(ref _nodeT, total);
         Array.Resize(ref _curX, total); Array.Resize(ref _curY, total);
         Array.Resize(ref _prevX, total); Array.Resize(ref _prevY, total);
         Array.Resize(ref _restLen, total);
@@ -344,7 +355,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             float t = pat.Tone[c] + pat.Dye[c] * 2f;
             foreach (var nd in pat.Paths[c])
             {
-                _baseX[k] = nd.X; _baseY[k] = nd.Y; _nodeZ[k] = nd.Z; tone[k] = t;
+                _baseX[k] = nd.X; _baseY[k] = nd.Y; _nodeZ[k] = nd.Z; _nodeT[k] = nd.T; tone[k] = t;
                 k++;
             }
         }
@@ -359,6 +370,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             _baseX[k] = -halfW + 2f * halfW * u;
             _baseY[k] = SinnetPattern.BarY;
             _nodeZ[k] = 0.45f;
+            _nodeT[k] = 0f;
             tone[k] = 4.5f;
             k++;
         }
@@ -541,17 +553,21 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         for (int i = 0; i < _segCount; i++)
         {
             int n = _segNode[i];
-            int o = i * 8;
+            int o = i * 12;
             _gpu[o] = _curX[n]; _gpu[o + 1] = _curY[n];
             _gpu[o + 2] = _curX[n + 1]; _gpu[o + 3] = _curY[n + 1];
             _gpu[o + 4] = (_nodeZ[n] + _nodeZ[n + 1]) * 0.5f;
             _gpu[o + 5] = _segWidth[i];
             _gpu[o + 6] = _segTone[i];
             _gpu[o + 7] = _segArc[i];
+            _gpu[o + 8] = _nodeT[n];
+            _gpu[o + 9] = _nodeT[n + 1];
+            _gpu[o + 10] = _restLen[n + 1];
+            _gpu[o + 11] = 0f;
         }
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_segBuf.Handle, 0, Map.WriteDiscard, 0, ref mapped));
-        fixed (float* src = _gpu) Unsafe.CopyBlock(mapped.PData, src, (uint)(_segCount * 32));
+        fixed (float* src = _gpu) Unsafe.CopyBlock(mapped.PData, src, (uint)(_segCount * 48));
         _context.Unmap((ID3D11Resource*)_segBuf.Handle, 0);
     }
 
@@ -561,8 +577,10 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         {
             Res = new Vector2(ctx.Width, ctx.Height),
             CordRadius = CordR,
-            ShadowS = ShadowScale,
+            QuadS = QuadScale,
             Palette = (uint)_palette,
+            Material = (uint)_material,
+            Reading = (uint)_reading,
             Exposure = _exposure,
             BloomStrength = 0.35f,
             BloomThreshold = 0.75f,
@@ -570,6 +588,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             Fade = _fade,
             Time = t,
             Pad0 = 0,
+            Pad1 = 0,
         };
         MappedSubresource mapped = default;
         SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_cb.Handle, 0, Map.WriteDiscard, 0, ref mapped));
@@ -645,8 +664,10 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         {
             float2 Res;
             float CordRadius;
-            float ShadowS;
+            float QuadS;
             uint Palette;
+            uint Material;
+            uint Reading;
             float Exposure;
             float BloomStrength;
             float BloomThreshold;
@@ -654,6 +675,7 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             float Fade;
             float Time;
             float Pad0;
+            float Pad1;
         };
 
         Buffer<float4> Segs : register(t3);
@@ -693,36 +715,39 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
         struct COut
         {
             float4 pos : SV_Position;
-            float across : TEXCOORD0;
-            float2 perp : TEXCOORD1;
-            float3 zta : TEXCOORD2;   // depth, tone code, arc
+            float2 bpos : TEXCOORD0;
+            float4 seg : TEXCOORD1;    // p0.xy, p1.xy
+            float4 misc : TEXCOORD2;   // depth, cord radius, tone code, arc at p0
+            float3 twist : TEXCOORD3;  // turns at p0 and p1, then the segment's rest length
         };
 
         COut CordVS(uint vid : SV_VertexID)
         {
             uint si = vid / 6;
             uint k = vid % 6;
-            float4 a = Segs[si * 2];
-            float4 b = Segs[si * 2 + 1];
+            float4 a = Segs[si * 3];
+            float4 b = Segs[si * 3 + 1];
+            float4 c3 = Segs[si * 3 + 2];
             float2 p0 = a.xy, p1 = a.zw;
             float2 d = p1 - p0;
             float len = length(d);
             float2 t = len > 1e-6 ? d / len : float2(0, 1);
             float2 n = float2(-t.y, t.x);
 
-            float hw = b.y * ShadowS;
+            float hw = b.y * QuadS;
             // the panel is tied from the top down; anything below the working line is not there yet
             float midY = (p0.y + p1.y) * 0.5;
             if (midY < TieY) hw = 0.0;
 
-            float2 c = QUAD[k];
-            float2 p = lerp(p0, p1, c.x) + n * c.y * hw + t * (c.x * 2.0 - 1.0) * hw;
+            float2 q = QUAD[k];
+            float2 p = lerp(p0, p1, q.x) + n * q.y * hw + t * (q.x * 2.0 - 1.0) * hw;
 
             COut o;
             o.pos = float4(boardToClip(p), 0, 1);
-            o.across = c.y;
-            o.perp = n;
-            o.zta = float3(b.x, b.z, b.w);
+            o.bpos = p;
+            o.seg = float4(p0, p1);
+            o.misc = float4(b.x, b.y, b.z, b.w);
+            o.twist = c3.xyz;
             return o;
         }
 
@@ -734,26 +759,101 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             else { lo = float3(0.42, 0.37, 0.30); hi = float3(0.96, 0.90, 0.78); dye = float3(0.55, 0.48, 0.38); }
         }
 
+        float h21(float2 p)
+        {
+            p = frac(p * float2(123.34, 345.45));
+            p += dot(p, p + 34.345);
+            return frac(p.x * p.y);
+        }
+
+        // Each cord is a real material: how hard it is spun, how much it frays, how it takes light.
+        void materialParams(uint m, out float plies, out float plyPitch, out float grain,
+                            out float fuzzLen, out float fuzzAmt, out float fuzzDens,
+                            out float specPow, out float specAmt, out float edge)
+        {
+            if (m == 1)        // yarn: soft, light, a dense halo of fibres
+            { plies = 2.0; plyPitch = 42.0; grain = 0.07; fuzzLen = 1.05; fuzzAmt = 0.40; fuzzDens = 190.0; specPow = 5.0;  specAmt = 0.05; edge = 0.55; }
+            else if (m == 2)   // cotton rope: three plies, mild nap, gentle sheen
+            { plies = 3.0; plyPitch = 74.0; grain = 0.05; fuzzLen = 0.34; fuzzAmt = 0.18; fuzzDens = 120.0; specPow = 18.0; specAmt = 0.22; edge = 0.90; }
+            else if (m == 3)   // silk: smooth, hard-edged, a bright band down its length
+            { plies = 2.0; plyPitch = 120.0; grain = 0.015; fuzzLen = 0.0; fuzzAmt = 0.0;  fuzzDens = 60.0;  specPow = 70.0; specAmt = 0.85; edge = 1.00; }
+            else               // jute: dense, wiry, hard-spun, with the occasional stray strand
+            { plies = 3.0; plyPitch = 62.0; grain = 0.13; fuzzLen = 0.85; fuzzAmt = 0.20; fuzzDens = 55.0;  specPow = 9.0;  specAmt = 0.10; edge = 0.95; }
+        }
+
+        float3 twistRamp(float x)
+        {
+            // cool where rotation cancels, hot where it accumulates
+            float3 a = float3(0.20, 0.32, 0.46);
+            float3 b = float3(0.35, 0.72, 0.72);
+            float3 c = float3(0.98, 0.78, 0.32);
+            float3 d = float3(1.05, 0.36, 0.22);
+            return x < 0.33 ? lerp(a, b, x / 0.33)
+                 : (x < 0.66 ? lerp(b, c, (x - 0.33) / 0.33) : lerp(c, d, saturate((x - 0.66) / 0.34)));
+        }
+
         float4 CordPS(COut i) : SV_Target
         {
-            float r = abs(i.across) * ShadowS;
-            float aCord = smoothstep(1.03, 0.90, r);
-            float aShade = (1.0 - aCord) * saturate((ShadowS - r) / (ShadowS - 1.0));
-            if (aCord + aShade <= 0.003) discard;
+            float2 p0 = i.seg.xy, p1 = i.seg.zw;
+            float2 ba = p1 - p0, pa = i.bpos - p0;
+            float bb = max(dot(ba, ba), 1e-12);
+            float hRaw = dot(pa, ba) / bb;
+            // Keep the start hemisphere but drop the end cap: consecutive segments then tile
+            // without overlapping, and the next segment's hemisphere fills the corner as a round
+            // join. A cord's last segment ends flat, which is what a cut end looks like anyway.
+            if (hRaw > 1.0) discard;
+            float hParam = saturate(hRaw);
+            float2 delta = pa - ba * hParam;
+            float dist = length(delta);
+            float rad = i.misc.y;
+            float r = dist / max(rad, 1e-6);
+            float2 dir = dist > 1e-6 ? delta / dist : float2(0, 1);
 
-            float tv = i.zta.y;
+            float tv = i.misc.z;
             float isWood = tv >= 4.0 ? 1.0 : 0.0;
             float isDye = (tv >= 2.0 && tv < 4.0) ? 1.0 : 0.0;
             float tone = tv - isWood * 4.0 - isDye * 2.0;
 
-            // round cord: the cross coordinate gives the surface normal
-            float cs = clamp(i.across * ShadowS, -1.0, 1.0);
-            float nz = sqrt(saturate(1.0 - cs * cs));
-            float3 nrm = normalize(float3(i.perp * cs, nz));
+            float plies, plyPitch, grain, fuzzLen, fuzzAmt, fuzzDens, specPow, specAmt, edge;
+            materialParams(Material, plies, plyPitch, grain, fuzzLen, fuzzAmt, fuzzDens, specPow, specAmt, edge);
+            if (isWood > 0.5) { fuzzLen = 0.0; fuzzAmt = 0.0; grain = 0.10; specPow = 24.0; specAmt = 0.18; plies = 0.0; }
+
+            // arc length along the cord, measured on the rest shape so the fibre pattern stays
+            // continuous across nodes even where the fringe stretches
+            float segLen = sqrt(bb);
+            float arc = i.misc.w + hParam * (i.twist.z > 1e-6 ? i.twist.z : segLen);
+
+            float aCord = smoothstep(1.0 + 0.10 * (1.0 - edge), 1.0 - 0.16 * (2.0 - edge), r);
+
+            float inSpan = step(0.0, hRaw) * step(hRaw, 1.0);
+
+            // fuzz: strands standing off the surface. Sparse and long reads as stray fibres
+            // (jute); dense and short reads as a soft halo (yarn). Sideways only, like the
+            // shadow below, or each node would print a tick on its neighbour.
+            float fuzzA = 0.0;
+            if (fuzzAmt > 0.0 && r > 0.85)
+            {
+                float ang = atan2(dir.y, dir.x);
+                float cell = floor(ang * fuzzDens * 0.15) + floor(arc * fuzzDens);
+                float hcell = h21(float2(cell, cell * 0.37));
+                float reach = 1.0 + fuzzLen * hcell * hcell;
+                fuzzA = (r < reach) ? fuzzAmt * saturate(1.0 - (r - 1.0) / max(fuzzLen, 1e-3)) * (0.55 + 0.45 * hcell) : 0.0;
+                fuzzA *= (1.0 - aCord) * inSpan;
+            }
+
+            // Contact shadow, cast only alongside the cord. If it spilled past the caps, every
+            // node would tick-mark its own neighbour and the cord would read as a string of beads.
+            float shadowA = (r > 1.0) ? inSpan * saturate((QuadS - r) / (QuadS - 1.0)) * (1.0 - aCord) * 0.40 : 0.0;
+            shadowA *= saturate(1.0 - fuzzA * 2.2);
+            if (aCord + fuzzA + shadowA <= 0.004) discard;
+
+            // round cord: the surface normal comes straight from the capsule distance field
+            float rc = min(r, 1.0);
+            float3 nrm = normalize(float3(dir * rc, sqrt(saturate(1.0 - rc * rc))));
             float3 L = normalize(float3(-0.42, 0.52, 0.74));
             float diff = saturate(dot(nrm, L));
             float3 H = normalize(L + float3(0, 0, 1));
-            float spec = pow(saturate(dot(nrm, H)), 30.0);
+            float spec = pow(saturate(dot(nrm, H)), specPow) * specAmt;
 
             float3 lo, hi, dye;
             paletteColors(Palette, lo, hi, dye);
@@ -761,16 +861,36 @@ public sealed unsafe class GpuSinnetSketch : IGpuSketch, IConfigurableSketch, IP
             baseCol = lerp(baseCol, dye, isDye);
             baseCol = lerp(baseCol, float3(0.20, 0.14, 0.09), isWood);
 
-            // the fibre twist of real cord
-            float tw = 0.5 + 0.5 * sin(i.zta.z * 150.0 + cs * 2.6);
-            float shade = (0.30 + 0.85 * diff) * lerp(0.87, 1.0, tw) * lerp(1.0, 0.75, isWood);
-            // depth: cords further back sit in shadow
-            float dz = saturate(i.zta.x * 0.5 + 0.5);
+            if (Reading == 1)
+            {
+                float turns = lerp(i.twist.x, i.twist.y, hParam);
+                baseCol = lerp(baseCol, twistRamp(saturate(abs(turns) / 5.0)), isWood > 0.5 ? 0.0 : 0.92);
+            }
+            else if (Reading == 2)
+            {
+                float hue = frac(tone * 3.17 + isDye * 0.5);
+                float3 rgb = saturate(abs(frac(hue + float3(0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0);
+                baseCol = lerp(baseCol, 0.30 + 0.70 * rgb, isWood > 0.5 ? 0.0 : 0.80);
+            }
+
+            // the plies of the cord, spiralling around it, plus the fibre grain
+            float2 tang = ba / max(segLen, 1e-6);
+            float2 perp = float2(-tang.y, tang.x);
+            float csign = clamp(dot(dir, perp) * rc, -1.0, 1.0);
+            float phi = asin(csign);
+            float ply = plies > 0.0 ? 0.5 + 0.5 * cos(phi * plies + arc * plyPitch) : 1.0;
+            float fib = h21(float2(floor(arc * 900.0), floor(csign * 3.0 + 4.0)));
+            float shade = (0.32 + 0.86 * diff) * lerp(0.90, 1.0, ply) * (1.0 - grain * fib);
+
+            float dz = saturate(i.misc.x * 0.5 + 0.5);
             shade *= lerp(0.55, 1.0, dz);
 
-            float3 col = baseCol * shade + spec * 0.35 * (1.0 - isWood);
-            float a = (aCord + aShade * 0.55) * Fade;
-            return float4(col * aCord * Fade, a);
+            float3 col = baseCol * shade + spec * (1.0 - isWood);
+            float3 fuzzCol = baseCol * (0.86 + 0.34 * diff) * 1.18;
+
+            float3 outRgb = (col * aCord + fuzzCol * fuzzA) * Fade;
+            float outA = (aCord + fuzzA + shadowA) * Fade;
+            return float4(outRgb, outA);
         }
 
         float4 WallPS(FSOut i) : SV_Target
