@@ -34,6 +34,7 @@ static class Program
         var rng = new Random(12345);
         int worst = 0;
         float lowestY = 0f;
+        int kings = 0, accords = 0;
         for (int i = 0; i < iters; i++)
         {
             float d = (i % 101) / 100f;
@@ -42,6 +43,8 @@ static class Program
             try
             {
                 var pat = SinnetPattern.Compose(rng, d, mode, i % 3, arc, i % 4, i % 4);
+                if (pat.Recipe.Contains("king")) kings++;
+                if (pat.Recipe.Contains("accord")) accords++;
                 int nodes = 0;
                 for (int c = 0; c < SinnetPattern.Cords; c++)
                 {
@@ -61,7 +64,8 @@ static class Program
                 return;
             }
         }
-        Console.WriteLine($"OK {iters} compositions, max nodes {worst}, lowest y {lowestY:0.000}");
+        Console.WriteLine($"OK {iters} compositions, max nodes {worst}, lowest y {lowestY:0.000}, "
+                        + $"{accords} accords in {kings} king scenes");
     }
 
     /// <summary>Headless capture harness. Usage: --capture &lt;pattern&gt; [palette] [material] [reading] [outDir].</summary>

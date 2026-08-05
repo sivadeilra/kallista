@@ -104,6 +104,16 @@ public sealed class SinnetPattern
         },
     };
 
+    // The king scene is the only one with an outcome, because it is the only one
+    // where anything is being asked for.
+    private static readonly string[] Accord =
+    {
+        "The King is Made an Ally",
+        "An Accord is Struck",
+        "He is Answered, and Bound To",
+        "The Long Approach is Repaid",
+    };
+
     private readonly int[] _slotCord = new int[Cords];   // which cord sits in each slot
     private readonly int[] _cordSlot = new int[Cords];
     private readonly float[] _twist = new float[Cords];  // turns accumulated so far, per cord
@@ -659,18 +669,47 @@ public sealed class SinnetPattern
             {
                 pat.Recipe.Add("king");
                 var king = Mask((4, 19));
-                var supplicant = rng.NextDouble() < 0.5 ? Mask((0, 7)) : Mask((16, 23));
+                bool onLeft = rng.NextDouble() < 0.5;
+                var supplicant = onLeft ? Mask((0, 7)) : Mask((16, 23));
+
+                // The second act. Whether the appeal is granted has to be settled
+                // before the supplicant is tied, because a mass expands to fill
+                // whatever it is given and would otherwise leave no room for its own
+                // outcome.
+                bool accord = rng.NextDouble() < 0.38;
+
                 pat.TieMass(rng, king, 3, d, 0.52f);
                 if (rng.NextDouble() < 0.30 && pat.Room(0.34f) > 0.12f) pat.Dowel();
                 pat.Silence(Lerp(0.30f, 0.16f, d));
-                pat.TieMass(rng, supplicant, 1, d, 0.12f);
+                pat.TieMass(rng, supplicant, 1, d, accord ? 0.34f : 0.12f);
+
+                // What must NOT happen here is that the gradient collapses: he is
+                // made an ally, not made an equal, and he is still a king. So the
+                // masses keep their sizes and the silence between them is left
+                // exactly as wide as it was -- that distance is what obliged the
+                // supplicant to use words in the first place, and an accord does not
+                // repeal it. The only thing that changes is that something now
+                // crosses it. The binding is anchored on the supplicant's side and
+                // reaches in, because the petition travelled and the king did not.
+                if (accord && pat.Room(0.10f) > 0.15f)
+                {
+                    pat.Recipe.Add("accord");
+                    if (onLeft) pat.Gather(0, 15, 0.15f);
+                    else pat.Gather(8, 23, 0.15f);
+                    pat.Caption = Accord[rng.Next(Accord.Length)];
+                }
+
                 cut = 0;
                 break;
             }
         }
 
         pat.Fringe(cut);
-        pat.Caption = Captions[Math.Clamp(arc - 1, 0, Captions.Length - 1)][rng.Next(Captions[Math.Clamp(arc - 1, 0, Captions.Length - 1)].Length)];
+        if (pat.Caption.Length == 0)
+        {
+            int pool = Math.Clamp(arc - 1, 0, Captions.Length - 1);
+            pat.Caption = Captions[pool][rng.Next(Captions[pool].Length)];
+        }
         return pat;
     }
 
