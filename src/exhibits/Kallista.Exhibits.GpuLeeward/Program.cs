@@ -1,6 +1,7 @@
 using System.Drawing;
 using Kallista.Canvas;
 using Kallista.Gpu;
+using NAudio.Wave;
 
 namespace Kallista.Exhibits.GpuLeeward;
 
@@ -48,7 +49,7 @@ static class Program
 
         try
         {
-            var sketch = new GpuLeewardSketch();
+            var sketch = new GpuLeewardSketch { EnableLiveAudio = false };
             Configure(sketch, "Ensemble", ensemble);
             Configure(sketch, "Weather", weather);
             Configure(sketch, "Palette", palette);
@@ -56,6 +57,10 @@ static class Program
             Configure(sketch, "Reading", reading);
             sketch.SetSeed(seed);
             ((IConfigurableSketch)sketch).Sliders.First(s => s.Name == "Sand").OnChanged?.Invoke(sandRate);
+
+            string wavPath = Path.Combine(outDir, $"{prefix}.wav");
+            using var wavWriter = new WaveFileWriter(wavPath, sketch.AudioSynth.WaveFormat);
+            float[] audioBlock = new float[768 * 2]; // 16 ms @ 48 kHz stereo per sim frame
 
             var host = new D3D11SketchHost(sketch) { Dock = DockStyle.Fill };
             var form = new Form
@@ -72,10 +77,13 @@ static class Program
             File.AppendAllText(log, $"[{DateTime.Now:HH:mm:ss}] begin {prefix} ({ensemble} / {weather} / {palette})\n");
             host.ScreenshotSaved += p => File.AppendAllText(log, $"  saved {Path.GetFileName(p)}\n");
 
-            long[] shots = { 220, 560, 860, 1180, 1500 };
+            long[] shots = { 120, 480, 860, 1180, 1500 };
             int nextShot = 0;
             host.FrameRendered += f =>
             {
+                int nRead = sketch.AudioSynth.Read(audioBlock, 0, audioBlock.Length);
+                wavWriter.WriteSamples(audioBlock, 0, nRead);
+
                 if (nextShot < shots.Length && f.FrameCount >= shots[nextShot])
                 {
                     string path = Path.Combine(outDir, $"{prefix}_{shots[nextShot]:0000}.png");
@@ -85,7 +93,7 @@ static class Program
                 }
                 else if (nextShot >= shots.Length && f.FrameCount >= shots[^1] + 20)
                 {
-                    File.AppendAllText(log, $"  end at frame {f.FrameCount}\n");
+                    File.AppendAllText(log, $"  end at frame {f.FrameCount} ({sketch.WeatherSummary})\n");
                     form.Close();
                 }
             };

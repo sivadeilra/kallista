@@ -449,6 +449,19 @@ void FluidProjectCS(uint3 id : SV_DispatchThreadID)
     VelOut[id] = v;
 }
 
+// Sample 16 world-space 3D fluid velocity probes (2 for wind-chime + 12 for cloth banner + 2 spare)
+StructuredBuffer<float4> ProbePoints : register(t13);
+RWStructuredBuffer<float4> ProbeVelocities : register(u6);
+
+[numthreads(16, 1, 1)]
+void SampleWindProbesCS(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= 16u) return;
+    float3 wp = ProbePoints[id.x].xyz;
+    float3 u = VelIn.SampleLevel(LinearClamp, saturate(UvFromWorld(wp)), 0).xyz;
+    ProbeVelocities[id.x] = float4(u, 0.0);
+}
+
 // -------------------- 3. Wind Contour Filaments --------------------
 
 struct ContourNode
@@ -1379,10 +1392,20 @@ struct MeshPsIn
 
 MeshPsIn MeshVS(MeshVsIn vin)
 {
-    PlacedObj o = Objects[ActiveObj];
-    float4 wp = mul(float4(vin.Pos, 1.0), o.World);
-    // Uniform scale + rotation -> World upper 3x3 transforms normals cleanly after normalize
-    float3 wn = normalize(mul(float4(vin.Normal, 0.0), o.World).xyz);
+    float4 wp;
+    float3 wn;
+    if (ActiveObj < 6u)
+    {
+        PlacedObj o = Objects[ActiveObj];
+        wp = mul(float4(vin.Pos, 1.0), o.World);
+        wn = normalize(mul(float4(vin.Normal, 0.0), o.World).xyz);
+    }
+    else
+    {
+        // Dynamic world-space meshes: Wind-Chime (6), Roman Vexillum cloth (7), Linen Pennant cloth (8)
+        wp = float4(vin.Pos, 1.0);
+        wn = normalize(vin.Normal);
+    }
 
     MeshPsIn oOut;
     oOut.PosH = mul(wp, ViewProj);
@@ -1407,6 +1430,77 @@ MeshPsOut MeshPS(MeshPsIn pin)
     float3 marbleCol, basaltCol, travCol, sandBright, sandShadow;
     GetPaletteColors(Palette, marbleCol, basaltCol, travCol, sandBright, sandShadow);
 
+    float shadow = SoftSceneShadow(pin.WorldPos + N * 0.012, L, SolidSdf, SandSdfRead);
+    float ndl = saturate(dot(N, L));
+    float3 H = normalize(L + V);
+    float3 rimDir = normalize(float3(-L.x, 0.35, -L.z));
+    float rim = pow(1.0 - saturate(dot(N, V)), 3.2) * saturate(dot(N, rimDir) * 0.6 + 0.4);
+    float3 keyCol = float3(1.04, 0.99, 0.93);
+    float3 fillCol = float3(0.14, 0.16, 0.20);
+
+    // Dynamic Wind-Chime, Staff & Cloth Banner materials (ActiveObj >= 6)
+    if (ActiveObj >= 6u)
+    {
+        float aoDyn = lerp(0.30, 1.0, abs(pin.AoCurv.x));
+        float3 dynCol;
+
+        if (ActiveObj == 6u)
+        {
+            if (pin.AoCurv.x >= 0.0)
+            {
+                // Brushed patinated bronze (chime tubes, canopy, wind-sail, banner staff & crossbar)
+                float3 bronzeBase = float3(0.44, 0.32, 0.19) * (0.94 + 0.12 * Noise3(pin.WorldPos * 95.0));
+                float specB = pow(saturate(dot(N, H)), 36.0) * 0.46 * shadow;
+                float strikeGlow = saturate(pin.AoCurv.y);
+                dynCol = bronzeBase * (keyCol * (ndl * 0.82 + 0.10) * shadow + fillCol * aoDyn * 1.25)
+                       + float3(0.95, 0.78, 0.50) * specB
+                       + float3(0.28, 0.24, 0.20) * rim * 0.35
+                       + float3(0.42, 0.30, 0.14) * strikeGlow;
+            }
+            else
+            {
+                // Oiled dark walnut striker & fine suspension cord
+                float3 woodBase = float3(0.15, 0.11, 0.085);
+                float specW = pow(saturate(dot(N, H)), 18.0) * 0.08 * shadow;
+                dynCol = woodBase * (keyCol * ndl * 0.80 * shadow + fillCol * aoDyn * 1.2) + specW;
+            }
+        }
+        else
+        {
+            // Woven cloth banner: ActiveObj == 7 -> Roman Vexillum (deep oxide-crimson + antique border)
+            //                     ActiveObj == 8 -> Minimalist Pennant (raw unbleached museum linen)
+            float weave = (Noise3(pin.WorldPos * 240.0) - 0.5) * 0.08;
+            float borderMask = smoothstep(0.052, 0.020, pin.AoCurv.y);
+
+            float3 clothBase;
+            if (ActiveObj == 7u)
+            {
+                float3 crimson = (Palette >= 2u) ? float3(0.30, 0.14, 0.13) : float3(0.44, 0.115, 0.095);
+                float3 trim    = (Palette >= 2u) ? float3(0.46, 0.42, 0.36) : float3(0.56, 0.41, 0.22);
+                clothBase = lerp(crimson, trim, borderMask * 0.65) * (1.0 + weave);
+            }
+            else
+            {
+                float3 linen = (Palette == 2u) ? float3(0.62, 0.61, 0.58) : float3(0.64, 0.58, 0.49);
+                float3 hem   = linen * 0.76;
+                clothBase = lerp(linen, hem, borderMask * 0.55) * (1.0 + weave);
+            }
+
+            // Soft diffuse + warm translucent backlit scattering through the woven fabric!
+            float backLight = saturate(dot(-N, L)) * 0.34 * shadow;
+            float wrapC = saturate((dot(N, L) + 0.22) / 1.22);
+            float sheen = pow(1.0 - saturate(abs(dot(N, V))), 2.6) * 0.08;
+
+            dynCol = clothBase * (keyCol * (wrapC * 0.80 + backLight) * shadow + fillCol * aoDyn * 1.15)
+                   + clothBase * sheen;
+        }
+
+        MeshPsOut dynOut;
+        dynOut.Color = float4(dynCol, 1.0);
+        dynOut.RayDist = length(pin.WorldPos - CameraPos);
+        return dynOut;
+    }
+
     float matKind = Objects[ActiveObj].SdfInvSpanAndMat.w;
     float3 baseAlbedo = (matKind < 0.5) ? marbleCol : ((matKind < 1.5) ? basaltCol : travCol);
 
@@ -1427,24 +1521,14 @@ MeshPsOut MeshPS(MeshPsIn pin)
     float creviceDust = saturate(nearDrift * 0.82 + upward * cavity * saturate(sandCell.x * 4.5) * 0.72);
 
     float3 albedo = lerp(baseAlbedo, sandBright * 0.92, creviceDust);
-
-    float shadow = SoftSceneShadow(pin.WorldPos + N * 0.012, L, SolidSdf, SandSdfRead);
-    float ndl = saturate(dot(N, L));
-
-    // Cool gallery rim light + warm key light + baked 40-ray ambient occlusion
-    float3 rimDir = normalize(float3(-L.x, 0.35, -L.z));
-    float rim = pow(1.0 - saturate(dot(N, V)), 3.2) * saturate(dot(N, rimDir) * 0.6 + 0.4);
     float ao = lerp(0.25, 1.0, pin.AoCurv.x);
 
     // Subtle marble subsurface wrap vs crisp basalt specular
     float wrap = saturate((dot(N, L) + 0.25) / 1.25);
-    float3 H = normalize(L + V);
     float specPow = (matKind > 0.5 && matKind < 1.5) ? 42.0 : 22.0;
     float specAmt = (matKind > 0.5 && matKind < 1.5) ? 0.14 : 0.06;
     float spec = pow(saturate(dot(N, H)), specPow) * specAmt * shadow * (1.0 - creviceDust);
 
-    float3 keyCol = float3(1.04, 0.99, 0.93);
-    float3 fillCol = float3(0.14, 0.16, 0.20);
     float3 col = albedo * (keyCol * (ndl * 0.78 + wrap * 0.16) * shadow + fillCol * ao)
                + float3(0.22, 0.25, 0.30) * rim * ao * 0.38
                + spec;

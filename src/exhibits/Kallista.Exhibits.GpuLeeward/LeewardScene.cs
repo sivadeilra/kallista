@@ -135,10 +135,10 @@ internal sealed unsafe class LeewardScene : IDisposable
 
         switch (ensembleIndex)
         {
-            case 1: // Caesar & Solids
-                TryPlaceSpecific(FindSculpture("Caesar"), new Vector3(-0.08f, 0f, -0.10f), 0.78f, YawFacingWind(rng, 0.35f), 0f);
+            case 1: // Caesar & Solids — Caesar faces straight into the oncoming -X wind, 15 deg off-center toward viewer
+                TryPlaceSpecific(FindSculpture("Caesar"), new Vector3(0.06f, 0f, -0.08f), 0.78f, CaesarIntoWindYaw(), 0f);
                 TryPlaceSpecific(FindPlatonic("Octahedron"), new Vector3(-0.62f, 0f, 0.28f), 0.40f, RandYaw(rng), 1f);
-                TryPlaceSpecific(FindPlatonic("Icosahedron"), new Vector3(0.42f, 0f, 0.34f), 0.34f, RandYaw(rng), 1f);
+                TryPlaceSpecific(FindPlatonic("Icosahedron"), new Vector3(0.48f, 0f, 0.36f), 0.34f, RandYaw(rng), 1f);
                 TryPlaceSpecific(FindPlatonic("Cube"), new Vector3(-0.48f, 0f, -0.46f), 0.28f, RandYaw(rng), 1f);
                 break;
 
@@ -157,14 +157,14 @@ internal sealed unsafe class LeewardScene : IDisposable
                 break;
 
             case 4: // Classical Forum
-                TryPlaceSpecific(FindSculpture("Caesar"), new Vector3(-0.42f, 0f, -0.32f), 0.72f, YawFacingWind(rng, 0.5f), 0f);
+                TryPlaceSpecific(FindSculpture("Caesar"), new Vector3(-0.36f, 0f, -0.30f), 0.72f, CaesarIntoWindYaw(), 0f);
                 TryPlaceSpecific(FindSculpture("Socrates"), new Vector3(0.18f, 0f, 0.30f), 0.66f, RandYaw(rng), 2f);
                 TryPlaceSpecific(FindSculpture("Napoleon"), new Vector3(0.38f, 0f, -0.36f), 0.66f, YawFacingWind(rng, 0.6f), 0f);
                 TryPlaceSpecific(FindPlatonic("Octahedron"), new Vector3(-0.68f, 0f, 0.36f), 0.34f, RandYaw(rng), 1f);
                 break;
 
             case 5: // Sculpture Study (all 5 museum pieces arranged cleanly)
-                TryPlaceSpecific(FindSculpture("Caesar"), new Vector3(-0.68f, 0f, -0.42f), 0.66f, -0.4f, 0f);
+                TryPlaceSpecific(FindSculpture("Caesar"), new Vector3(-0.64f, 0f, -0.42f), 0.66f, CaesarIntoWindYaw(), 0f);
                 TryPlaceSpecific(FindSculpture("Thinker"), new Vector3(-0.14f, 0f, 0.04f), 0.76f, 0.35f, 0f);
                 TryPlaceSpecific(FindSculpture("Eagle"), new Vector3(0.46f, 0f, -0.38f), 0.72f, -0.5f, 2f);
                 TryPlaceSpecific(FindSculpture("Socrates"), new Vector3(-0.62f, 0f, 0.46f), 0.60f, 0.4f, 2f);
@@ -226,7 +226,9 @@ internal sealed unsafe class LeewardScene : IDisposable
 
             if (ok)
             {
-                float yaw = model.Asset.Category == "Sculpture" ? YawFacingWind(rng, 0.85f) : RandYaw(rng);
+                float yaw = model.Asset.Name.Contains("Caesar", StringComparison.OrdinalIgnoreCase)
+                    ? CaesarIntoWindYaw((float)((rng.NextDouble() * 2.0 - 1.0) * 0.06))
+                    : (model.Asset.Category == "Sculpture" ? YawFacingWind(rng, 0.85f) : RandYaw(rng));
                 AddInstance(model, new Vector3(x, 0f, z), scale, yaw, matKind);
                 return;
             }
@@ -256,6 +258,13 @@ internal sealed unsafe class LeewardScene : IDisposable
 
     private static float YawFacingWind(Random rng, float spreadRad) =>
         (float)((rng.NextDouble() * 2.0 - 1.0) * spreadRad);
+
+    /// <summary>
+    /// At Yaw = 0, caesar.kmesh's nose points along (+0.393, 0, -0.919) (-66.84 deg).
+    /// Rotating by +1.713 rad (+98.16 deg) aims his nose &amp; gaze along (-cos 15 deg, 0, -sin 15 deg):
+    /// straight into the oncoming -X wind, 15 degrees off-center toward the front of the vitrine.
+    /// </summary>
+    private static float CaesarIntoWindYaw(float jitterRad = 0f) => 1.7132f + jitterRad;
 
     private static GpuModel UploadModel(ComPtr<ID3D11Device> device, MeshAsset asset)
     {

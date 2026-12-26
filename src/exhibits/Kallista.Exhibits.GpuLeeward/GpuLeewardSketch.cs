@@ -37,20 +37,24 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
     private static readonly string[] PaletteNames = { "Silica & Marble", "Ochre & Slate", "Volcanic Basalt", "Bone & Ash" };
     private static readonly string[] WeatherNames = { "Living World", "Squall & Scour", "Calm & Gusts", "Steady Tunnel" };
+    private static readonly string[] WitnessNames = { "Both", "Chime", "Flag", "None" };
     private static readonly string[] ReadingNames = { "Vitrine", "Wind Shear", "Avalanche" };
     private static readonly string[] CameraNames = { "Slow Orbit", "Three-Quarter", "Crosswind", "High Study" };
 
     public string Title => "Kallista · Leeward";
+    public bool EnableLiveAudio { get; init; } = true;
 
     internal string WeatherSummary =>
-        $"{_weather.CurrentRegime} spd={_curWeather.EffectiveWindSpeed:0.00} yaw={MathF.Atan2(_curWeather.WindDir.Z, _curWeather.WindDir.X) * 180f / MathF.PI:+0.0;-0.0}° turb={_curWeather.Turbulence:0.00} extSand={_curWeather.ExternalSandMult:0.00} scour={_curWeather.ScourIntensity:0.00}";
+        $"{_weather.CurrentRegime} spd={_curWeather.EffectiveWindSpeed:0.00} yaw={MathF.Atan2(_curWeather.WindDir.Z, _curWeather.WindDir.X) * 180f / MathF.PI:+0.0;-0.0}° turb={_curWeather.Turbulence:0.00} extSand={_curWeather.ExternalSandMult:0.00} scour={_curWeather.ScourIntensity:0.00} strikes={_totalChimeStrikes}";
 
     private int _ensemble;
     private int _palette;
     private int _weatherMode;
+    private int _witnessMode; // 0=Both, 1=Chime, 2=Flag, 3=None
     private int _reading;
     private int _cameraMode;
     private int _seed = 1;
+    private int _totalChimeStrikes;
 
     private float _windSpeed = 1.95f;
     private float _gustiness = 0.78f;
@@ -73,6 +77,12 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
     private readonly LeewardScene _scene = new();
     private readonly WeatherDirector _weather = new();
+    private readonly WindChime _chime = new();
+    private readonly WindBanner _banner = new();
+    private readonly LeewardAudioOutput _audio = new();
+    private readonly List<GpuMeshVertex> _dynVerts = new(4096);
+    private readonly List<uint> _dynIndices = new(16384);
+    private readonly Vector3[] _latestProbeVel = new Vector3[16];
     private WeatherSnapshot _curWeather;
     private Vector2 _prevailingRippleDir = new(1f, 0f);
 
@@ -96,6 +106,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private ComPtr<ID3D11ComputeShader> _sandApplyFluxCs;
     private ComPtr<ID3D11ComputeShader> _sandBuildSdfCs;
     private ComPtr<ID3D11ComputeShader> _sandSmoothSdfCs;
+    private ComPtr<ID3D11ComputeShader> _sampleWindProbesCs;
 
     // Graphics shaders
     private ComPtr<ID3D11VertexShader> _meshVs;
@@ -146,6 +157,22 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private ComPtr<ID3D11Buffer> _contourBuf;
     private ComPtr<ID3D11UnorderedAccessView> _contourUav;
     private ComPtr<ID3D11ShaderResourceView> _contourSrv;
+
+    // 16-point 3D fluid velocity probe buffers (non-stalling double-buffered staging readback)
+    private const int ProbeCount = 16;
+    private const int MaxDynVerts = 8192;
+    private const int MaxDynIndices = 24576;
+    private ComPtr<ID3D11Buffer> _probePtsBuf;
+    private ComPtr<ID3D11ShaderResourceView> _probePtsSrv;
+    private ComPtr<ID3D11Buffer> _probeVelBuf;
+    private ComPtr<ID3D11UnorderedAccessView> _probeVelUav;
+    private ComPtr<ID3D11Buffer> _probeStageA, _probeStageB;
+    private bool _probeStageWriteA = true;
+    private bool _probeStageReady;
+
+    // Dynamic vertex & index buffers for Wind-Chime & Cloth Banner
+    private ComPtr<ID3D11Buffer> _dynVb;
+    private ComPtr<ID3D11Buffer> _dynIb;
 
     // Screen-sized render targets
     private ComPtr<ID3D11Texture2D> _sceneTex;
@@ -248,6 +275,13 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         },
         new SketchOption
         {
+            Name = "Witness",
+            Choices = WitnessNames,
+            DefaultIndex = 0,
+            OnSelected = i => _witnessMode = i
+        },
+        new SketchOption
+        {
             Name = "Palette",
             Choices = PaletteNames,
             DefaultIndex = 0,
@@ -343,6 +377,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         CreateStatesAndBuffers();
         CreateSimulationVolumes();
         CreateSizedResources(ctx);
+
+        if (EnableLiveAudio)
+            _audio.StartLive();
     }
 
     public void Resize(GpuContext ctx) => CreateSizedResources(ctx);
@@ -365,8 +402,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _sandColumnPackCs = MakeCs(ctx, src, "SandColumnPackCS");
         _sandSlumpFluxCs  = MakeCs(ctx, src, "SandSlumpFluxCS");
         _sandApplyFluxCs  = MakeCs(ctx, src, "SandApplyFluxCS");
-        _sandBuildSdfCs   = MakeCs(ctx, src, "SandBuildSdfCS");
-        _sandSmoothSdfCs  = MakeCs(ctx, src, "SandSmoothSdfCS");
+        _sandBuildSdfCs      = MakeCs(ctx, src, "SandBuildSdfCS");
+        _sandSmoothSdfCs     = MakeCs(ctx, src, "SandSmoothSdfCS");
+        _sampleWindProbesCs  = MakeCs(ctx, src, "SampleWindProbesCS");
 
         byte[] meshVsBytes = ctx.Compile(src, "MeshVS", "vs_5_0", "leeward");
         fixed (byte* p = meshVsBytes)
@@ -503,6 +541,52 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         // Structured buffers: Grains (32 bytes each) and Contours (16 bytes each)
         CreateStructuredBuffer(GrainCount, 32, out _grainBuf, out _grainSrv, out _grainUav);
         CreateStructuredBuffer(ContourCount * ContourLen, 16, out _contourBuf, out _contourSrv, out _contourUav);
+
+        // 16-point 3D fluid velocity probe buffers (dynamic input SRV -> GPU UAV -> double-buffered staging)
+        var probeInDesc = new BufferDesc
+        {
+            ByteWidth = ProbeCount * 16,
+            Usage = Usage.Dynamic,
+            BindFlags = (uint)BindFlag.ShaderResource,
+            CPUAccessFlags = (uint)CpuAccessFlag.Write,
+            MiscFlags = (uint)ResourceMiscFlag.BufferStructured,
+            StructureByteStride = 16,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateBuffer(&probeInDesc, (SubresourceData*)null, _probePtsBuf.GetAddressOf()));
+        var pSrvDesc = new ShaderResourceViewDesc { Format = Format.FormatUnknown, ViewDimension = D3DSrvDimension.D3D11SrvDimensionBuffer };
+        pSrvDesc.Anonymous.Buffer = new BufferSrv { FirstElement = 0, NumElements = ProbeCount };
+        SilkMarshal.ThrowHResult(_device.CreateShaderResourceView((ID3D11Resource*)_probePtsBuf.Handle, &pSrvDesc, _probePtsSrv.GetAddressOf()));
+
+        CreateStructuredBuffer(ProbeCount, 16, out _probeVelBuf, out var unusedProbeSrv, out _probeVelUav);
+        unusedProbeSrv.Dispose();
+
+        var stageDesc = new BufferDesc
+        {
+            ByteWidth = ProbeCount * 16,
+            Usage = Usage.Staging,
+            CPUAccessFlags = (uint)CpuAccessFlag.Read,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateBuffer(&stageDesc, (SubresourceData*)null, _probeStageA.GetAddressOf()));
+        SilkMarshal.ThrowHResult(_device.CreateBuffer(&stageDesc, (SubresourceData*)null, _probeStageB.GetAddressOf()));
+
+        // Dynamic vertex & index buffers for Wind-Chime & Cloth Banner
+        var dynVbDesc = new BufferDesc
+        {
+            ByteWidth = (uint)(MaxDynVerts * sizeof(GpuMeshVertex)),
+            Usage = Usage.Dynamic,
+            BindFlags = (uint)BindFlag.VertexBuffer,
+            CPUAccessFlags = (uint)CpuAccessFlag.Write,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateBuffer(&dynVbDesc, (SubresourceData*)null, _dynVb.GetAddressOf()));
+
+        var dynIbDesc = new BufferDesc
+        {
+            ByteWidth = MaxDynIndices * sizeof(uint),
+            Usage = Usage.Dynamic,
+            BindFlags = (uint)BindFlag.IndexBuffer,
+            CPUAccessFlags = (uint)CpuAccessFlag.Write,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateBuffer(&dynIbDesc, (SubresourceData*)null, _dynIb.GetAddressOf()));
     }
 
     private void CreateStructuredBuffer(
@@ -648,11 +732,101 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         BindConstantBufferAllStages();
 
         StepFluid();
+        SampleAndStepWitnesses( !frame.DeltaSeconds.Equals(0.0) );
         StepContours();
         StepGrainsAndSand();
 
         RenderScene3D(ctx);
         RenderPostProcess(ctx);
+    }
+
+    internal LeewardSynth AudioSynth => _audio.Synth;
+
+    private bool HasChime => _witnessMode == 0 || _witnessMode == 1;
+    private bool HasBanner => _witnessMode == 0 || _witnessMode == 2;
+
+    private void SampleAndStepWitnesses(bool _)
+    {
+        // 1. Upload 16 world probe positions (2 chime + 12 banner) & dispatch SampleWindProbesCS
+        Span<Vector3> bannerPts = stackalloc Vector3[12];
+        _banner.FillFluidProbePoints(bannerPts);
+
+        MappedSubresource mapIn = default;
+        SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_probePtsBuf.Handle, 0, Map.WriteDiscard, 0, &mapIn));
+        Vector4* dstPts = (Vector4*)mapIn.PData;
+        dstPts[0] = new Vector4(_chime.SailProbeWorldPos, 0f);
+        dstPts[1] = new Vector4(_chime.RingProbeWorldPos, 0f);
+        for (int i = 0; i < 12; i++)
+            dstPts[2 + i] = new Vector4(bannerPts[i], 0f);
+        dstPts[14] = Vector4.Zero;
+        dstPts[15] = Vector4.Zero;
+        _context.Unmap((ID3D11Resource*)_probePtsBuf.Handle, 0);
+
+        ref Volume3D velCurr = ref (_velIsA ? ref _velA : ref _velB);
+        ID3D11ShaderResourceView* velSrv = velCurr.Srv.Handle;
+        ID3D11ShaderResourceView* ptsSrv = _probePtsSrv.Handle;
+        ID3D11UnorderedAccessView* pUav = _probeVelUav.Handle;
+
+        _context.CSSetShader(_sampleWindProbesCs, (ID3D11ClassInstance**)null, 0);
+        _context.CSSetShaderResources(2, 1, &velSrv);
+        _context.CSSetShaderResources(13, 1, &ptsSrv);
+        _context.CSSetUnorderedAccessViews(6, 1, &pUav, (uint*)null);
+        _context.Dispatch(1, 1, 1);
+
+        ID3D11ShaderResourceView* nullSrv = null;
+        ID3D11UnorderedAccessView* nullUav = null;
+        _context.CSSetShaderResources(2, 1, &nullSrv);
+        _context.CSSetShaderResources(13, 1, &nullSrv);
+        _context.CSSetUnorderedAccessViews(6, 1, &nullUav, (uint*)null);
+
+        // Double-buffered async staging readback (zero GPU stall via DoNotWait!)
+        ComPtr<ID3D11Buffer> writeStage = _probeStageWriteA ? _probeStageA : _probeStageB;
+        ComPtr<ID3D11Buffer> readStage  = _probeStageWriteA ? _probeStageB : _probeStageA;
+        _context.CopyResource((ID3D11Resource*)writeStage.Handle, (ID3D11Resource*)_probeVelBuf.Handle);
+
+        if (_probeStageReady)
+        {
+            const uint D3D11MapFlagDoNotWait = 0x100000u;
+            MappedSubresource mapOut = default;
+            int hr = _context.Map((ID3D11Resource*)readStage.Handle, 0, Map.Read, D3D11MapFlagDoNotWait, &mapOut);
+            if (HResult.IndicatesSuccess(hr) && mapOut.PData is not null)
+            {
+                Vector4* srcVel = (Vector4*)mapOut.PData;
+                for (int i = 0; i < ProbeCount; i++)
+                    _latestProbeVel[i] = new Vector3(srcVel[i].X, srcVel[i].Y, srcVel[i].Z);
+                _context.Unmap((ID3D11Resource*)readStage.Handle, 0);
+            }
+        }
+        _probeStageWriteA = !_probeStageWriteA;
+        _probeStageReady = true;
+
+        // 2. Step Wind-Chime pendulum mechanics + modal strike synthesis
+        if (HasChime)
+        {
+            _chime.Step(StepDt, _latestProbeVel[0], _latestProbeVel[1], _curWeather.Turbulence,
+                (tube, impactSpd, pan) =>
+                {
+                    _totalChimeStrikes++;
+                    _audio.Synth.TriggerStrike(tube, impactSpd, pan);
+                });
+        }
+
+        // 3. Step XPBD Cloth Banner (Roman Vexillum or Minimalist Pennant)
+        if (HasBanner)
+        {
+            ReadOnlySpan<Vector3> clothWind = _latestProbeVel.AsSpan(2, 12);
+            _banner.Step(StepDt, clothWind, _curWeather.Turbulence);
+        }
+
+        // 4. Update subtle wind breath & silica grain whisper on the synthesizer
+        float sandActivity = Math.Clamp(
+            SmoothSandEntryRamp() * (_curWeather.ExternalSandMult * 0.7f + _curWeather.ScourIntensity * 0.55f) * (_sandRate / 1.25f),
+            0f, 1.5f);
+        _audio.Synth.SetAtmosphere(
+            _curWeather.EffectiveWindSpeed,
+            _curWeather.Turbulence,
+            sandActivity,
+            enabled: _witnessMode != 3);
     }
 
     private float SmoothSandEntryRamp()
@@ -667,6 +841,15 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _weather.Reset(_seed);
         _curWeather = _weather.Step(StepDt, _simTime, _windSpeed, _gustiness, _weatherMode);
         _prevailingRippleDir = Vector2.Normalize(new Vector2(_curWeather.WindDir.X, _curWeather.WindDir.Z) + new Vector2(1e-5f, 0f));
+
+        var placementRng = new Random(_seed * 31337 + 19);
+        _chime.Reset(_scene.Placed, placementRng);
+        _banner.Reset(_scene.Placed, _chime.CeilingAnchor, placementRng);
+        _totalChimeStrikes = 0;
+        _probeStageReady = false;
+        Vector3 initWind = _curWeather.WindDir * _curWeather.EffectiveWindSpeed;
+        Array.Fill(_latestProbeVel, initWind);
+
         _sceneAge = 0.0;
         _velIsA = true;
         _presIsA = true;
@@ -1012,6 +1195,59 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
                 _context.IASetIndexBuffer(inst.Model.IndexBuffer, Format.FormatR32Uint, 0);
                 _context.DrawIndexed((uint)inst.Model.IndexCount, 0, 0);
             }
+
+            // 1b. Dynamic kinetic witnesses (Wind-Chime + Banner Staff in batch A, Cloth Banner in batch B)
+            if (HasChime || HasBanner)
+            {
+                _dynVerts.Clear();
+                _dynIndices.Clear();
+
+                if (HasChime)
+                    _chime.AppendMesh(_dynVerts, _dynIndices);
+                if (HasBanner)
+                    _banner.AppendStaffMesh(_dynVerts, _dynIndices);
+
+                int hardwareIndexCount = _dynIndices.Count;
+
+                if (HasBanner)
+                    _banner.AppendClothMesh(_dynVerts, _dynIndices);
+
+                int totalDynIndices = _dynIndices.Count;
+
+                if (_dynVerts.Count > 0 && _dynVerts.Count <= MaxDynVerts && totalDynIndices <= MaxDynIndices)
+                {
+                    var vSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_dynVerts);
+                    var iSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_dynIndices);
+
+                    MappedSubresource mv = default;
+                    SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_dynVb.Handle, 0, Map.WriteDiscard, 0, &mv));
+                    vSpan.CopyTo(new Span<GpuMeshVertex>(mv.PData, vSpan.Length));
+                    _context.Unmap((ID3D11Resource*)_dynVb.Handle, 0);
+
+                    MappedSubresource mi = default;
+                    SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_dynIb.Handle, 0, Map.WriteDiscard, 0, &mi));
+                    iSpan.CopyTo(new Span<uint>(mi.PData, iSpan.Length));
+                    _context.Unmap((ID3D11Resource*)_dynIb.Handle, 0);
+
+                    ID3D11Buffer* dvb = _dynVb.Handle;
+                    _context.IASetVertexBuffers(0, 1, &dvb, &stride, &offset);
+                    _context.IASetIndexBuffer(_dynIb, Format.FormatR32Uint, 0);
+
+                    if (hardwareIndexCount > 0)
+                    {
+                        UpdateConstantBuffer(ctx, activeObj: 6u, sandRamp: sandRamp);
+                        _context.DrawIndexed((uint)hardwareIndexCount, 0, 0);
+                    }
+
+                    int clothIndexCount = totalDynIndices - hardwareIndexCount;
+                    if (clothIndexCount > 0)
+                    {
+                        uint clothObjId = _banner.Style == BannerStyle.Vexillum ? 7u : 8u;
+                        UpdateConstantBuffer(ctx, activeObj: clothObjId, sandRamp: sandRamp);
+                        _context.DrawIndexed((uint)clothIndexCount, (uint)hardwareIndexCount, 0);
+                    }
+                }
+            }
         }
 
         // 2. Raymarch 3D volumetric sand drifts (depth-composited against MeshDistTex & writing SV_Depth!)
@@ -1287,6 +1523,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
     public void Dispose()
     {
+        _audio.Dispose();
         DisposeSizedResources();
 
         _solidSdf.Dispose();
@@ -1300,6 +1537,10 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
         _grainSrv.Dispose(); _grainUav.Dispose(); _grainBuf.Dispose();
         _contourSrv.Dispose(); _contourUav.Dispose(); _contourBuf.Dispose();
+        _probePtsSrv.Dispose(); _probePtsBuf.Dispose();
+        _probeVelUav.Dispose(); _probeVelBuf.Dispose();
+        _probeStageA.Dispose(); _probeStageB.Dispose();
+        _dynVb.Dispose(); _dynIb.Dispose();
 
         _cb.Dispose();
         _linearClamp.Dispose();
@@ -1327,6 +1568,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _sandApplyFluxCs.Dispose();
         _sandBuildSdfCs.Dispose();
         _sandSmoothSdfCs.Dispose();
+        _sampleWindProbesCs.Dispose();
 
         _meshVs.Dispose(); _meshPs.Dispose();
         _fullscreenVs.Dispose(); _sandRayPs.Dispose();

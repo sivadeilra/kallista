@@ -205,9 +205,22 @@ ambient occlusion, and a `64³` `R16_FLOAT` local SDF):
   saltate across exposed floor, scour off windward crests during gales, and settle in
   leeward wakes and upward stone ledges ($n_y > 0.75$). Resting sand cascades via
   hysteretic 8-neighbor avalanches ($\theta_s = 36.5^\circ \to \theta_d = 31^\circ$).
-- **Coupled rendering.** Full-detail rasterized meshes write HDR color and linear ray
-  distance; `SandRayPS` marches a bisection-refined sub-voxel sand SDF (`SandBuildSdfCS` +
-  `SandSmoothSdfCS`) against `MeshDistTex` and outputs `SV_Depth` so airborne grains, wind
-  contour ribbons, and the 12 medium-gray vitrine border lines occlude accurately in pure
-  `#000000` space.
+- **Kinetic witnesses & modal soundscape (`WindChime`, `WindBanner`, `LeewardAudio`,
+  `SampleWindProbesCS`).** A non-stalling double-buffered GPU probe pass reads 16 live 3-D
+  fluid velocities (`DoNotWait` staging) to drive two compliant physical witnesses:
+  - *Wind-Chime* — five patinated bronze tubes ($L_k \propto 1/\sqrt{f_k}$, tuned to open
+    suspended `D5–E5–A5–B5–E6`) hung around a double-pendulum walnut striker and hammered
+    bronze wind-sail (*tanzaku*). Clapper-to-tube collisions transfer momentum to kick the
+    struck tube outward and excite real-time 48 kHz Euler–Bernoulli modal synthesis
+    ($1 : 2.756 : 5.404$ beam partials + ovality beating + wooden tap + FDN gallery reverb)
+    over an ultra-quiet (`-38 dB`) resonator-filtered breath of wind and quartz ticks.
+  - *Standard* — an XPBD cloth mesh (`22 × 20` structural, shear, and 2-hop bending
+    constraints with aerodynamic normal pressure and traveling flutter waves), automatically
+    pairing a weathervaning Roman *Vexillum* in oxide-crimson with classical busts and a
+    raw unbleached-linen *Pennant* elsewhere.
+- **Coupled rendering.** Full-detail rasterized meshes and dynamic bronze/cloth witnesses
+  write HDR color and linear ray distance; `SandRayPS` marches a bisection-refined sub-voxel
+  sand SDF (`SandBuildSdfCS` + `SandSmoothSdfCS`) against `MeshDistTex` and outputs
+  `SV_Depth` so airborne grains, wind contour ribbons, and the 12 medium-gray vitrine
+  border lines occlude accurately in pure `#000000` space.
 
