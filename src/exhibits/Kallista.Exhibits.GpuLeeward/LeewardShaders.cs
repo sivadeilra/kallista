@@ -38,7 +38,7 @@ cbuffer SimParams : register(b0)
     float WindSpeed;
 
     float3 KeyLightDir;
-    float Gustiness;
+    float Turbulence;
 
     uint PlacedCount;
     uint ActiveObj;
@@ -59,6 +59,12 @@ cbuffer SimParams : register(b0)
     uint GrainCount;
     uint ContourCount;
     uint ContourLen;
+
+    float4 GustJet0;      // (centerY, centerZ, radius, boost)
+    float4 GustJet1;      // (centerY, centerZ, radius, boost)
+    float4 SandPlume0;    // (centerY, centerZ, invRadiusY, invRadiusZ)
+    float4 SandPlume1;    // (centerY, centerZ, invRadiusY, invRadiusZ)
+    float4 WeatherExtra;  // .x = ScourIntensity, .y = BaseWindRef, .zw = prevailing ripple XZ
 
     PlacedObj Objects[6];
 };
@@ -200,22 +206,51 @@ bool IsSolidCell(int3 c)
 
 float3 InflowVelocity(float3 wp)
 {
-    // Boundary-layer profile strong enough near the floor to saltate upwind grains cleanly into the scene
+    // Smooth boundary-layer profile: during LaminarCalm (Turbulence ~ 0.03), flow becomes clean & parallel!
     float hNorm = saturate(wp.y / 1.25);
     float blProfile = pow(saturate(wp.y / 0.10 + 0.38), 0.22);
 
-    float3 nPos = wp * 2.3 + float3(-Time * 0.65, Time * 0.18, Seed * 3.1);
-    float gustWave = Noise3(nPos * 0.7) * 0.65 + Noise3(nPos * 1.9) * 0.35;
-    float gustFactor = 1.0 + Gustiness * (gustWave - 0.46) * 1.30;
+    // Project transverse cross-wind coordinate so angled gusts carry coherent 3D jet tubes into the vitrine
+    float zCross = wp.z * WindDir.x - (wp.x - BoxMin.x) * WindDir.z;
 
-    // Gentle turbulent cross-eddies
-    float cy = (Noise3(nPos + 7.3) - 0.5) * 0.24 * Gustiness * smoothstep(0.02, 0.25, wp.y);
-    float cz = (Noise3(nPos + 19.1) - 0.5) * 0.40 * Gustiness;
+    float d0Sq = ((wp.y - GustJet0.x) * (wp.y - GustJet0.x) + (zCross - GustJet0.y) * (zCross - GustJet0.y))
+               / max(0.03, GustJet0.z * GustJet0.z);
+    float d1Sq = ((wp.y - GustJet1.x) * (wp.y - GustJet1.x) + (zCross - GustJet1.y) * (zCross - GustJet1.y))
+               / max(0.03, GustJet1.z * GustJet1.z);
 
-    float3 u = WindDir * (WindSpeed * blProfile * max(0.42, gustFactor));
+    float jetBoost = exp(-d0Sq) * GustJet0.w + exp(-d1Sq) * GustJet1.w;
+
+    // Traveling multi-scale atmospheric eddy structure (vanishes smoothly in LaminarCalm)
+    float3 nPos = wp * 2.1 - WindDir * (Time * 1.15) + float3(0.0, Time * 0.14, Seed * 3.1);
+    float eddyWave = Noise3(nPos * 0.85) * 0.65 + Noise3(nPos * 2.3) * 0.35;
+    float spatialMod = 1.0 + Turbulence * ((eddyWave - 0.48) * 1.15) + jetBoost;
+
+    // Cross-stream turbulent swirl (nearly zero in LaminarCalm -> parallel laminar streamlines!)
+    float cy = (Noise3(nPos + 7.3) - 0.5) * 0.34 * Turbulence * smoothstep(0.02, 0.22, wp.y);
+    float cz = (Noise3(nPos + 19.1) - 0.5) * 0.52 * Turbulence;
+
+    float3 u = WindDir * (WindSpeed * blProfile * clamp(spatialMod, 0.25, 2.45));
     u.y += cy * WindSpeed;
-    u.z += cz * WindSpeed * (0.4 + 0.6 * hNorm);
+    u.z += cz * WindSpeed * (0.35 + 0.65 * hNorm);
     return u;
+}
+
+bool IsUpwindInflowCell(int3 c)
+{
+    if (WindDir.x > 0.05 && c.x <= 1) return true;
+    if (WindDir.z > 0.06 && c.z <= 1) return true;
+    if (WindDir.z < -0.06 && c.z >= GZ - 2) return true;
+    if (WindDir.y < -0.04 && c.y >= GY - 2) return true;
+    return false;
+}
+
+bool IsOpenOutflowCell(int3 c)
+{
+    if (c.x >= GX - 2) return true;
+    if (WindDir.y >= -0.03 && c.y >= GY - 1) return true;
+    if (WindDir.z <= 0.04 && c.z == 0) return true;
+    if (WindDir.z >= -0.04 && c.z == GZ - 1) return true;
+    return false;
 }
 
 [numthreads(8, 8, 8)]
@@ -242,8 +277,8 @@ void FluidAdvectVortCS(uint3 id : SV_DispatchThreadID)
 
     float3 wp = WorldFromCell(c);
 
-    // Upwind inflow boundary (left face x <= 1, plus angled z entry when WindDir.z != 0)
-    if (c.x <= 1 || (WindDir.z > 0.08 && c.z == 0) || (WindDir.z < -0.08 && c.z == GZ - 1))
+    // Upwind window from the external atmosphere (follows angled crosswinds & diving downdrafts)
+    if (IsUpwindInflowCell(c))
     {
         VelOut[id] = float4(InflowVelocity(wp), 0.0);
         return;
@@ -342,8 +377,8 @@ void FluidJacobiCS(uint3 id : SV_DispatchThreadID)
     if (id.x >= (uint)GX || id.y >= (uint)GY || id.z >= (uint)GZ) return;
     int3 c = int3(id);
 
-    // Open pressure=0 at downwind/top/side exits so wind exits freely without backpressure reflection
-    if (c.x >= GX - 2 || c.y >= GY - 1 || c.z == 0 || c.z == GZ - 1)
+    // Open pressure=0 on downwind/exit faces; Neumann dp/dn=0 on active upwind inflow faces
+    if (IsOpenOutflowCell(c))
     {
         PresOut[id] = 0.0;
         return;
@@ -357,18 +392,18 @@ void FluidJacobiCS(uint3 id : SV_DispatchThreadID)
     float pCenter = PresIn[c];
     int3 xp = c + int3(1,0,0);
     int3 xm = max(c - int3(1,0,0), int3(0,0,0));
-    int3 yp = c + int3(0,1,0);
+    int3 yp = min(c + int3(0,1,0), int3(GX-1, GY-1, GZ-1));
     int3 ym = max(c - int3(0,1,0), int3(0,0,0));
-    int3 zp = c + int3(0,0,1);
-    int3 zm = c - int3(0,0,1);
+    int3 zp = min(c + int3(0,0,1), int3(GX-1, GY-1, GZ-1));
+    int3 zm = max(c - int3(0,0,1), int3(0,0,0));
 
-    // Pure Neumann dp/dn = 0 against solid surfaces, floor y=0, and upwind x=0
+    // Pure Neumann dp/dn = 0 against solid surfaces, floor y=0, and active upwind inflow faces
     float pR = IsSolidCell(xp) ? pCenter : PresIn[xp];
     float pL = (c.x == 0 || IsSolidCell(xm)) ? pCenter : PresIn[xm];
-    float pU = IsSolidCell(yp) ? pCenter : PresIn[yp];
+    float pU = (c.y == GY - 1 || IsSolidCell(yp)) ? pCenter : PresIn[yp];
     float pD = (c.y == 0 || IsSolidCell(ym)) ? pCenter : PresIn[ym];
-    float pF = IsSolidCell(zp) ? pCenter : PresIn[zp];
-    float pB = IsSolidCell(zm) ? pCenter : PresIn[zm];
+    float pF = (c.z == GZ - 1 || IsSolidCell(zp)) ? pCenter : PresIn[zp];
+    float pB = (c.z == 0 || IsSolidCell(zm)) ? pCenter : PresIn[zm];
 
     PresOut[id] = (pR + pL + pU + pD + pF + pB - DivIn[c]) / 6.0;
 }
@@ -384,7 +419,7 @@ void FluidProjectCS(uint3 id : SV_DispatchThreadID)
         VelOut[id] = float4(0, 0, 0, 0);
         return;
     }
-    if (c.x <= 1)
+    if (IsUpwindInflowCell(c))
     {
         VelOut[id] = VelIn[c];
         return;
@@ -470,6 +505,30 @@ void ContourInitCS(uint3 id : SV_DispatchThreadID)
     }
 }
 
+// Sample an upwind entry point across whichever vitrine faces look into the external wind
+float3 SampleUpwindEntryPoint(uint rng, float y0, float marginZ)
+{
+    float wx = max(0.05, WindDir.x * BoxSpan.z);
+    float wz = abs(WindDir.z) * BoxSpan.x;
+    float chooseZFace = wz / (wx + wz);
+
+    float rFace = Hash01(rng + 3u);
+    float rSpan = Hash01(rng + 19u);
+    float rJit  = Hash01(rng + 29u) * 0.035;
+
+    if (rFace < chooseZFace && abs(WindDir.z) > 0.06)
+    {
+        float x = lerp(BoxMin.x + 0.03, BoxMax.x - 0.12, rSpan);
+        float z = (WindDir.z > 0.0) ? (BoxMin.z + 0.02 + rJit) : (BoxMax.z - 0.02 - rJit);
+        return float3(x, y0, z);
+    }
+    else
+    {
+        float z = lerp(-marginZ, marginZ, rSpan);
+        return float3(BoxMin.x + 0.02 + rJit, y0, z);
+    }
+}
+
 [numthreads(64, 1, 1)]
 void ContourStepCS(uint3 id : SV_DispatchThreadID)
 {
@@ -487,18 +546,27 @@ void ContourStepCS(uint3 id : SV_DispatchThreadID)
 
     uint rng = HashU(id.x * 2654435761u + FrameIndex * 19349663u + 71u);
     float3 uProbe = VelIn.SampleLevel(LinearClamp, saturate(UvFromWorld(p)), 0).xyz;
-    bool stalled = (length(uProbe) < 0.08) && (Hash01(rng + 7u) < 0.05);
+    bool stalled = (length(uProbe) < 0.06) && (Hash01(rng + 7u) < 0.05);
     bool outOfBox = (p.x > BoxMax.x - 0.015 || p.x < BoxMin.x - 0.05 ||
                      p.y > BoxMax.y - 0.015 || abs(p.z) > BoxMax.z - 0.015 || stalled);
 
-    // Staggered respawn so clean contour lines continuously glide through the vitrine
+    // Staggered respawn on active upwind faces: uniform sheet in LaminarCalm, clustered into gust jets during squalls/gales!
     if (outOfBox)
     {
-        if (Hash01(rng) < 0.16)
+        if (Hash01(rng) < 0.18)
         {
             float ySpawn = lerp(0.06, 0.96, Hash01(rng + 11u));
-            float zSpawn = lerp(-0.82, 0.82, Hash01(rng + 23u));
-            float3 startP = float3(BoxMin.x + 0.02, ySpawn, zSpawn);
+            float3 startP = SampleUpwindEntryPoint(rng + 37u, ySpawn, 0.86);
+
+            // In gusty regimes, pull ~60% of contour filaments toward the active 3-D gust jet cores
+            if (Turbulence > 0.25 && Hash01(rng + 43u) < 0.60)
+            {
+                float4 jet = (Hash01(rng + 47u) < 0.6) ? GustJet0 : GustJet1;
+                startP.y = clamp(jet.x + (Hash01(rng + 53u) - 0.5) * jet.z * 1.3, 0.06, 1.05);
+                if (abs(startP.x - BoxMin.x) < 0.08)
+                    startP.z = clamp(jet.y + (Hash01(rng + 59u) - 0.5) * jet.z * 1.3, -0.86, 0.86);
+            }
+
             for (uint c = 0; c < ContourLen; c++)
             {
                 ContourNode resetNd;
@@ -531,10 +599,10 @@ void ContourStepCS(uint3 id : SV_DispatchThreadID)
     }
 
     float spd = max(0.05, length(u2));
-    // Fade near upwind/downwind borders so lines appear and vanish gracefully
-    float edgeFade = smoothstep(BoxMin.x + 0.01, BoxMin.x + 0.14, pNext.x)
-                   * smoothstep(BoxMax.x - 0.01, BoxMax.x - 0.18, pNext.x)
-                   * smoothstep(BoxMax.z - 0.01, BoxMax.z - 0.12, abs(pNext.z));
+    // Fade gracefully near ALL four horizontal borders of the vitrine
+    float edgeFade = smoothstep(BoxMin.x + 0.008, BoxMin.x + 0.12, pNext.x)
+                   * smoothstep(BoxMax.x - 0.008, BoxMax.x - 0.16, pNext.x)
+                   * smoothstep(BoxMax.z - 0.008, BoxMax.z - 0.12, abs(pNext.z));
 
     // Only activate visible subset proportional to ContourAmount
     float activeMask = (float(id.x) < ContourAmount * float(ContourCount)) ? 1.0 : 0.0;
@@ -557,6 +625,10 @@ struct Grain
 
 RWStructuredBuffer<Grain> Grains : register(u0);
 RWTexture3D<uint> DepositGrid : register(u1);
+RWTexture3D<uint> ErodeGridRW : register(u5);
+
+//Quantum of voxel volume per grain (shared between deposition & wind scouring for exact mass conservation!)
+static const float GrainQuantum = 0.050;
 
 [numthreads(256, 1, 1)]
 void GrainInitCS(uint3 id : SV_DispatchThreadID)
@@ -581,19 +653,91 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
 
     if (g.Active <= 0.0)
     {
-        // Delicate airborne density so sculptures & contour lines stay crystal clear
-        float spawnProb = SandRate * saturate(WindSpeed / 1.8) * 0.015;
+        // First 20,480 threads (bijectively mapped 1-to-1 onto GX*GZ = 160*128 columns!) handle
+        // physical wind scouring / re-entrainment of EXISTING resting sand during high-speed blows!
+        if (id.x < 20480u)
+        {
+            uint col = (id.x * 16777619u + FrameIndex * 49979693u) % 20480u;
+            int rx = (int)(col % 160u);
+            int rz = (int)(col / 160u);
+
+            if (rx > 1 && rx < GX - 2 && rz > 1 && rz < GZ - 2)
+            {
+                // Locate topmost exposed resting sand cell in this column (roofs, shoulders, or floor dunes)
+                int topY = -1;
+                float topFill = 0.0;
+                [loop] for (int ry = GY - 2; ry >= 0; ry--)
+                {
+                    int3 cTest = int3(rx, ry, rz);
+                    if (SolidSdf[cTest] > 0.0)
+                    {
+                        float f = SandVolRead[cTest].x;
+                        if (f >= GrainQuantum * 0.95)
+                        {
+                            topY = ry;
+                            topFill = f;
+                            break;
+                        }
+                    }
+                }
+
+                if (topY >= 0)
+                {
+                    float3 u1 = VelIn[int3(rx, min(GY - 1, topY + 1), rz)].xyz;
+                    float3 u2 = VelIn[int3(rx, min(GY - 1, topY + 2), rz)].xyz;
+                    float3 uLocal = (length(u2) > length(u1)) ? u2 : u1;
+                    float spdLocal = length(uLocal);
+
+                    // Exposed elevated caps & windward crests scour readily when a high-speed gust hits
+                    float scourBoost = WeatherExtra.x;
+                    float elevBias = (topY >= 3) ? 0.28 : 0.0;
+                    float thresh = lerp(1.90, 1.15, saturate(scourBoost * 0.90)) - elevBias;
+
+                    float scourProb = saturate((spdLocal - thresh) * 0.65) * saturate(0.22 + scourBoost * 0.90);
+                    if (Hash01(rng + 53u) < scourProb)
+                    {
+                        InterlockedAdd(ErodeGridRW[int3(rx, topY, rz)], 1u);
+
+                        float3 cellBase = BoxMin + float3(float(rx) + 0.5, float(topY) + topFill + 0.22, float(rz) + 0.5) * VoxelSize;
+                        float3 jitter = float3(Hash01(rng + 61u) - 0.5, 0.0, Hash01(rng + 67u) - 0.5) * VoxelSize;
+                        float lift = lerp(0.38, 1.25, Hash01(rng + 73u)) * saturate(spdLocal * 0.40);
+                        float3 scatter = (float3(Hash01(rng + 79u), 0.5, Hash01(rng + 83u)) - 0.5) * (0.48 * saturate(Turbulence));
+
+                        g.Pos = cellBase + jitter;
+                        g.Vel = uLocal * lerp(0.50, 0.92, Hash01(rng + 89u)) + float3(0.0, lift, 0.0) + scatter;
+                        g.Active = 1.6; // marks scoured grain
+                        Grains[id.x] = g;
+                        return;
+                    }
+                }
+            }
+            Grains[id.x] = g;
+            return;
+        }
+
+        // Remaining 110,592 threads spawn EXTERNAL windborne sand in heterogeneous billowing plumes
+        // (SandRate becomes 0 during DryGale blows, ~0.04 during LaminarCalm, and bursts in SandSquall!)
+        float rH = Hash01(rng + 5u);
+        float y0 = (rH < 0.55)
+            ? lerp(0.015, 0.52, pow(rH / 0.55, 1.25))
+            : lerp(0.48, 1.18, (rH - 0.55) / 0.45);
+        float3 p0 = SampleUpwindEntryPoint(rng + 13u, y0, 0.90);
+
+        // Evaluate heterogeneous external plume concentration at entry point p0
+        float zCross = p0.z * WindDir.x - (p0.x - BoxMin.x) * WindDir.z;
+        float dy0 = (p0.y - SandPlume0.x) * SandPlume0.z;
+        float dz0 = (zCross - SandPlume0.y) * SandPlume0.w;
+        float dy1 = (p0.y - SandPlume1.x) * SandPlume1.z;
+        float dz1 = (zCross - SandPlume1.y) * SandPlume1.w;
+
+        float billow = Noise3(p0 * 3.4 - WindDir * (Time * 1.9) + Seed);
+        float plumeMask = max(exp(-(dy0 * dy0 + dz0 * dz0)), exp(-(dy1 * dy1 + dz1 * dz1)) * 0.85);
+        // Mix localized streamers (84%) with subtle ambient drift (16%)
+        float spatialSand = (0.16 + 1.85 * plumeMask) * (0.42 + 1.18 * billow);
+
+        float spawnProb = SandRate * spatialSand * saturate(WindSpeed / 1.5) * 0.030;
         if (Hash01(rng) < spawnProb)
         {
-            // 55% lower saltation sheet, 45% higher suspension veil so crowns, brows, backs & wings catch sand
-            float rH = Hash01(rng + 5u);
-            float y0 = (rH < 0.55)
-                ? lerp(0.015, 0.52, pow(rH / 0.55, 1.25))
-                : lerp(0.48, 1.18, (rH - 0.55) / 0.45);
-            float z0 = lerp(-0.88, 0.88, Hash01(rng + 17u));
-            float x0 = BoxMin.x + 0.015 + Hash01(rng + 29u) * 0.04;
-
-            float3 p0 = float3(x0, y0, z0);
             float3 u0 = InflowVelocity(p0);
             g.Pos = p0;
             g.Vel = u0 * lerp(0.84, 1.05, Hash01(rng + 41u));
@@ -648,7 +792,9 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
             float impactSpd = length(g.Vel);
 
             float3 uShear = VelIn.SampleLevel(LinearClamp, saturate(UvFromWorld(g.Pos + nSurf * (VoxelSize * 1.6))), 0).xyz;
-            float windRatio = length(uShear) / max(0.35, WindSpeed);
+            // Use ABSOLUTE physical air speed (m/s), NOT normalized ratio, so LaminarCalm settles grains
+            // gently while high-speed DryGale blasts keep grains saltating until they reach deep leeward shelter!
+            float shearSpd = length(uShear);
             float solidNear = SolidSdf.SampleLevel(LinearClamp, saturate(UvFromWorld(g.Pos)), 0);
             float sandNear  = SandSdfRead.SampleLevel(LinearClamp, saturate(UvFromWorld(g.Pos)), 0);
 
@@ -658,24 +804,20 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
             float trapChance = 0.0;
             if (onSculpture)
             {
-                // Only surfaces gentler than static friction (~41 deg -> ny > 0.75) can catch resting sand directly;
-                // steeper facets (like a Dodecahedron's 63.4-deg side pentagons) shed grains cleanly down to the base!
                 if (nSurf.y > 0.75)
                 {
-                    trapChance = saturate(1.05 - windRatio * 0.68) * saturate((nSurf.y - 0.72) * 3.8);
+                    trapChance = saturate((1.90 - shearSpd) * 0.65) * saturate((nSurf.y - 0.72) * 3.8);
                 }
             }
             else
             {
-                // On floor / sand drifts: trap ONLY where 3D obstacles or dunes genuinely slow the fluid!
-                // Free-stream wind (windRatio >= 0.72 far from models) keeps saltating grains hopping cleanly across black floor.
-                bool nearObstacleApron = (solidNear < 0.14) && (windRatio < 0.78);
-                bool inLeewardWake = (windRatio < 0.68) && (solidNear < 0.85 || onExistingDrift);
-                bool onDuneSlipFace = onExistingDrift && (windRatio < 0.74);
+                bool nearObstacleApron = (solidNear < 0.14) && (shearSpd < 1.55);
+                bool inLeewardWake = (shearSpd < 1.34) && (solidNear < 0.92 || onExistingDrift);
+                bool onDuneSlipFace = onExistingDrift && (shearSpd < 1.44);
 
                 if ((nearObstacleApron || inLeewardWake || onDuneSlipFace) && nSurf.y > 0.52)
                 {
-                    trapChance = saturate((0.80 - windRatio) * 2.4) * saturate(1.5 - impactSpd * 0.40);
+                    trapChance = saturate((1.58 - shearSpd) * 1.15) * saturate(1.55 - impactSpd * 0.38);
                 }
             }
 
@@ -722,19 +864,17 @@ RWTexture3D<float4> FluxCard : register(u2);     // +X, -X, +Z, -Z outgoing mass
 RWTexture3D<float4> FluxDiag : register(u3);     // +X+Z, -X+Z, +X-Z, -X-Z outgoing mass
 RWTexture3D<float> SandSdfWrite : register(u4);
 
-// Quantum of voxel volume added per deposited particle
-static const float GrainQuantum = 0.052;
-
 [numthreads(8, 8, 8)]
 void SandClearCS(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= (uint)GX || id.y >= (uint)GY || id.z >= (uint)GZ) return;
     SandVolWrite[id] = float2(0.0, 0.0);
     DepositGridRW[id] = 0u;
+    ErodeGridRW[id] = 0u;
     SandSdfWrite[id] = 10.0;
 }
 
-// Column pass 1: integrate atomic deposits, wind scour on exposed crests, and pack vertically onto floor & 3D overhangs!
+// Column pass 1: integrate atomic deposits & scoured ejections, and pack vertically onto floor & 3D overhangs!
 [numthreads(16, 1, 16)]
 void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
 {
@@ -749,6 +889,7 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
         {
             int3 c = int3(x, y, z);
             DepositGridRW[c] = 0u;
+            ErodeGridRW[c] = 0u;
             SandVolWrite[c] = float2(0.0, 0.0);
         }
         return;
@@ -762,7 +903,9 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
     {
         int3 c = int3(x, y, z);
         uint dep = 0u;
+        uint ero = 0u;
         InterlockedExchange(DepositGridRW[c], 0u, dep);
+        InterlockedExchange(ErodeGridRW[c], 0u, ero);
 
         float2 prev = SandVolRead[c];
         bool solid = (SolidSdf[c] <= 0.0);
@@ -775,9 +918,10 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
         }
         else
         {
-            float add = float(dep) * GrainQuantum;
-            colFill[y] = prev.x + add;
-            colSlide[y] = max(0.0, prev.y * 0.90);
+            float net = (float(dep) - float(ero)) * GrainQuantum;
+            colFill[y] = max(0.0, prev.x + net);
+            float eroAct = (ero > 0u) ? 0.55 : 0.0;
+            colSlide[y] = max(eroAct, prev.y * 0.90);
         }
     }
 
@@ -826,21 +970,6 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
             else
             {
                 colFill[k] = saturate(colFill[k]);
-            }
-        }
-    }
-
-    // Gentle wind scour on highly exposed top sand crests during strong gusts
-    for (int y2 = GY - 2; y2 >= 0; y2--)
-    {
-        if (!colSolid[y2] && colFill[y2] > 0.05 && (y2 == GY - 1 || colFill[y2 + 1] < 0.01))
-        {
-            int3 cAbove = int3(x, min(GY - 1, y2 + 1), z);
-            float spd = length(VelIn[cAbove].xyz);
-            if (spd > 2.35)
-            {
-                float scour = min(colFill[y2], (spd - 2.35) * 0.008);
-                colFill[y2] -= scour;
             }
         }
     }
@@ -1451,15 +1580,15 @@ SandRayOut SandRayPS(FsOut pin)
     float3 hitPos = ro + rd * t;
     float3 N = CalcSandNormal(hitPos);
 
-    // Aeolian wind-ripple micro-relief + fine quartz grain normal perturbation
-    float3 crossWind = float3(-WindDir.z, 0.0, WindDir.x);
-    float rippleCoord = dot(hitPos, WindDir) * 62.0 + Noise3(hitPos * 9.0) * 2.4;
+    // Aeolian wind-ripple micro-relief aligned with prevailing wind + fine quartz grain normal perturbation
+    float3 rippleAxis = normalize(float3(WeatherExtra.z, 0.0, WeatherExtra.w) + float3(1e-5, 0.0, 0.0));
+    float rippleCoord = dot(hitPos, rippleAxis) * 62.0 + Noise3(hitPos * 9.0) * 2.4;
     float rippleSlope = cos(rippleCoord) * 0.055 * saturate(N.y * 1.2);
     float3 grainBump = float3(
         Noise3(hitPos * 260.0) - 0.5,
         Noise3(hitPos * 260.0 + 17.3) - 0.5,
         Noise3(hitPos * 260.0 + 41.7) - 0.5) * 0.11;
-    N = normalize(N + WindDir * rippleSlope + grainBump);
+    N = normalize(N + rippleAxis * rippleSlope + grainBump);
 
     float3 V = -rd;
     float3 L = normalize(KeyLightDir);
@@ -1566,7 +1695,8 @@ GrainPsIn GrainVS(uint vid : SV_VertexID)
     float shadow = saturate(min(dL1 * 18.0, dL2 * 9.0) * 0.8 + 0.2);
 
     float3 grainCol = sandBright * lerp(0.32, 1.08, shadow) * lerp(0.85, 1.15, g.Seed);
-    float alpha = lerp(0.05, 0.15, g.Seed);
+    float baseAlpha = (g.Active > 1.2) ? lerp(0.09, 0.24, g.Seed) : lerp(0.05, 0.14, g.Seed);
+    float alpha = baseAlpha;
 
     o.PosH = float4(cClip.xy + offsetNdc * cClip.w, cClip.z, cClip.w);
     o.QuadUv = q;
@@ -1645,13 +1775,14 @@ ContourPsIn ContourVS(uint vid : SV_VertexID)
     taper = pow(saturate(taper), 0.75);
 
     float spd = lerp(n0.SpeedAndAlpha, n1.SpeedAndAlpha, uv.x);
-    float spdNorm = saturate(spd / max(0.5, WindSpeed * 1.45));
+    // Normalize against fixed physical reference speed so LaminarCalm reads calm/dim-gray and DryGales glow silver-blue!
+    float refSpd = max(0.8, WeatherExtra.y * 1.55);
+    float spdNorm = saturate(spd / refSpd);
 
-    // Subtle speed-encoded contour tone: calm neutral gray in slow wakes -> cool silver-cyan in fast jets
-    float3 slowCol = float3(0.36, 0.40, 0.46);
-    float3 fastCol = float3(0.76, 0.86, 0.96);
+    float3 slowCol = float3(0.32, 0.35, 0.40);
+    float3 fastCol = float3(0.80, 0.90, 1.00);
     float3 lineCol = lerp(slowCol, fastCol, spdNorm);
-    float alpha = taper * lerp(0.18, 0.50, spdNorm) * saturate(ContourAmount * 1.6);
+    float alpha = taper * lerp(0.15, 0.55, spdNorm) * saturate(ContourAmount * 1.6);
 
     o.PosH = cClip;
     o.V = uv.y;

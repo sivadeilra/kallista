@@ -36,21 +36,26 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private const int JacobiIters = 14;
 
     private static readonly string[] PaletteNames = { "Silica & Marble", "Ochre & Slate", "Volcanic Basalt", "Bone & Ash" };
+    private static readonly string[] WeatherNames = { "Living World", "Squall & Scour", "Calm & Gusts", "Steady Tunnel" };
     private static readonly string[] ReadingNames = { "Vitrine", "Wind Shear", "Avalanche" };
     private static readonly string[] CameraNames = { "Slow Orbit", "Three-Quarter", "Crosswind", "High Study" };
 
     public string Title => "Kallista · Leeward";
 
+    internal string WeatherSummary =>
+        $"{_weather.CurrentRegime} spd={_curWeather.EffectiveWindSpeed:0.00} yaw={MathF.Atan2(_curWeather.WindDir.Z, _curWeather.WindDir.X) * 180f / MathF.PI:+0.0;-0.0}° turb={_curWeather.Turbulence:0.00} extSand={_curWeather.ExternalSandMult:0.00} scour={_curWeather.ScourIntensity:0.00}";
+
     private int _ensemble;
     private int _palette;
+    private int _weatherMode;
     private int _reading;
     private int _cameraMode;
     private int _seed = 1;
 
     private float _windSpeed = 1.95f;
-    private float _gustiness = 0.55f;
-    private float _sandRate = 1.15f;
-    private float _contourAmt = 0.45f;
+    private float _gustiness = 0.78f;
+    private float _sandRate = 1.25f;
+    private float _contourAmt = 0.50f;
     private float _exposure = 1.08f;
 
     // Camera orbit state
@@ -67,6 +72,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private uint _frameIndex;
 
     private readonly LeewardScene _scene = new();
+    private readonly WeatherDirector _weather = new();
+    private WeatherSnapshot _curWeather;
+    private Vector2 _prevailingRippleDir = new(1f, 0f);
 
     private ComPtr<ID3D11Device> _device;
     private ComPtr<ID3D11DeviceContext> _context;
@@ -123,6 +131,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private Volume3D _presA, _presB;
     private Volume3D _sandVolA, _sandVolB;
     private Volume3D _depositGrid;
+    private Volume3D _erodeGrid;
     private Volume3D _fluxCard, _fluxDiag;
     private Volume3D _sandSdfRaw, _sandSdfSmooth;
     private bool _velIsA = true;
@@ -185,7 +194,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         public float WindSpeed;
 
         public Vector3 KeyLightDir;
-        public float Gustiness;
+        public float Turbulence;
 
         public uint PlacedCount;
         public uint ActiveObj;
@@ -207,6 +216,12 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         public uint ContourCount;
         public uint ContourLen;
 
+        public Vector4 GustJet0;
+        public Vector4 GustJet1;
+        public Vector4 SandPlume0;
+        public Vector4 SandPlume1;
+        public Vector4 WeatherExtra; // .x = ScourIntensity, .y = BaseWindSpeed, .zw = prevailing ripple XZ
+
         public PlacedObjectGpu Obj0;
         public PlacedObjectGpu Obj1;
         public PlacedObjectGpu Obj2;
@@ -223,6 +238,13 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             Choices = LeewardScene.EnsembleNames,
             DefaultIndex = 0,
             OnSelected = i => { _ensemble = i; _seed++; _needReset = true; }
+        },
+        new SketchOption
+        {
+            Name = "Weather",
+            Choices = WeatherNames,
+            DefaultIndex = 0,
+            OnSelected = i => _weatherMode = i
         },
         new SketchOption
         {
@@ -250,9 +272,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     public IReadOnlyList<SketchSlider> Sliders => new[]
     {
         new SketchSlider { Name = "Wind",     Min = 0.4, Max = 3.2, Default = 1.95, Format = "0.00", OnChanged = v => _windSpeed = (float)v },
-        new SketchSlider { Name = "Gusts",    Min = 0.0, Max = 1.0, Default = 0.55, Format = "0.00", OnChanged = v => _gustiness = (float)v },
-        new SketchSlider { Name = "Sand",     Min = 0.0, Max = 2.5, Default = 1.15, Format = "0.00", OnChanged = v => _sandRate = (float)v },
-        new SketchSlider { Name = "Contours", Min = 0.0, Max = 1.0, Default = 0.45, Format = "0.00", OnChanged = v => _contourAmt = (float)v },
+        new SketchSlider { Name = "Gusts",    Min = 0.0, Max = 1.0, Default = 0.78, Format = "0.00", OnChanged = v => _gustiness = (float)v },
+        new SketchSlider { Name = "Sand",     Min = 0.0, Max = 2.5, Default = 1.25, Format = "0.00", OnChanged = v => _sandRate = (float)v },
+        new SketchSlider { Name = "Contours", Min = 0.0, Max = 1.0, Default = 0.50, Format = "0.00", OnChanged = v => _contourAmt = (float)v },
         new SketchSlider { Name = "Exposure", Min = 0.5, Max = 2.2, Default = 1.08, Format = "0.00", OnChanged = v => _exposure = (float)v },
     };
 
@@ -520,6 +542,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _sandVolA      = CreateVol(Format.FormatR16G16Float);
         _sandVolB      = CreateVol(Format.FormatR16G16Float);
         _depositGrid   = CreateVol(Format.FormatR32Uint);
+        _erodeGrid     = CreateVol(Format.FormatR32Uint);
         _fluxCard      = CreateVol(Format.FormatR16G16B16A16Float);
         _fluxDiag      = CreateVol(Format.FormatR16G16B16A16Float);
         _sandSdfRaw    = CreateVol(Format.FormatR16Float);
@@ -613,6 +636,14 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             _needReset = false;
         }
 
+        _curWeather = _weather.Step(StepDt, _simTime, _windSpeed, _gustiness, _weatherMode);
+        // Prevailing ripple axis slowly slews toward active wind direction when wind is strong enough to move grains
+        if (_curWeather.EffectiveWindSpeed > 1.35f)
+        {
+            Vector2 w2 = Vector2.Normalize(new Vector2(_curWeather.WindDir.X, _curWeather.WindDir.Z) + new Vector2(1e-5f, 0f));
+            _prevailingRippleDir = Vector2.Normalize(Vector2.Lerp(_prevailingRippleDir, w2, StepDt * 0.45f));
+        }
+
         UpdateConstantBuffer(ctx, activeObj: 0, sandRamp: SmoothSandEntryRamp());
         BindConstantBufferAllStages();
 
@@ -633,6 +664,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private void ResetScene(GpuContext ctx)
     {
         _scene.Compose(_ensemble, _seed);
+        _weather.Reset(_seed);
+        _curWeather = _weather.Step(StepDt, _simTime, _windSpeed, _gustiness, _weatherMode);
+        _prevailingRippleDir = Vector2.Normalize(new Vector2(_curWeather.WindDir.X, _curWeather.WindDir.Z) + new Vector2(1e-5f, 0f));
         _sceneAge = 0.0;
         _velIsA = true;
         _presIsA = true;
@@ -643,17 +677,17 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
         // 1. Clear sand volumes
         UnbindAllCompute();
-        ID3D11UnorderedAccessView** clearUavs = stackalloc ID3D11UnorderedAccessView*[5]
+        ID3D11UnorderedAccessView** clearUavs = stackalloc ID3D11UnorderedAccessView*[6]
         {
-            _sandVolA.Uav.Handle, _depositGrid.Uav.Handle, null, null, _sandSdfSmooth.Uav.Handle
+            _sandVolA.Uav.Handle, _depositGrid.Uav.Handle, null, null, _sandSdfSmooth.Uav.Handle, _erodeGrid.Uav.Handle
         };
         _context.CSSetShader(_sandClearCs, (ID3D11ClassInstance**)null, 0);
-        _context.CSSetUnorderedAccessViews(0, 5, clearUavs, (uint*)null);
+        _context.CSSetUnorderedAccessViews(0, 6, clearUavs, (uint*)null);
         _context.Dispatch(GX / 8, GY / 8, GZ / 8);
 
         clearUavs[0] = _sandVolB.Uav.Handle;
         clearUavs[4] = _sandSdfRaw.Uav.Handle;
-        _context.CSSetUnorderedAccessViews(0, 5, clearUavs, (uint*)null);
+        _context.CSSetUnorderedAccessViews(0, 6, clearUavs, (uint*)null);
         _context.Dispatch(GX / 8, GY / 8, GZ / 8);
         UnbindAllCompute();
 
@@ -821,20 +855,21 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     {
         ref Volume3D velCurr = ref (_velIsA ? ref _velA : ref _velB);
 
-        // 1. Airborne sand advection, saltation & atomic voxel deposition
+        // 1. Airborne sand advection, saltation, atomic deposition & high-wind surface scouring
         {
+            ref Volume3D sandCurr = ref (_sandIsA ? ref _sandVolA : ref _sandVolB);
             ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[6]
             {
-                _solidSdf.Srv.Handle, null, velCurr.Srv.Handle, null, null, _sandSdfSmooth.Srv.Handle
+                _solidSdf.Srv.Handle, sandCurr.Srv.Handle, velCurr.Srv.Handle, null, null, _sandSdfSmooth.Srv.Handle
             };
-            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[2]
+            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[6]
             {
-                _grainUav.Handle, _depositGrid.Uav.Handle
+                _grainUav.Handle, _depositGrid.Uav.Handle, null, null, null, _erodeGrid.Uav.Handle
             };
 
             _context.CSSetShader(_grainStepCs, (ID3D11ClassInstance**)null, 0);
             _context.CSSetShaderResources(0, 6, srvs);
-            _context.CSSetUnorderedAccessViews(0, 2, uavs, (uint*)null);
+            _context.CSSetUnorderedAccessViews(0, 6, uavs, (uint*)null);
             _context.Dispatch((GrainCount + 255) / 256, 1, 1);
             UnbindAllCompute();
         }
@@ -878,7 +913,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             _sandIsA = !_sandIsA;
         }
 
-        // 4. Column pack: integrate new particle deposits + drop overhang avalanches onto ledges + wind scour
+        // 4. Column pack: integrate particle deposits & scoured ejections + drop overhang avalanches onto ledges
         {
             ref Volume3D sandIn = ref (_sandIsA ? ref _sandVolA : ref _sandVolB);
             ref Volume3D sandOut = ref (_sandIsA ? ref _sandVolB : ref _sandVolA);
@@ -887,14 +922,14 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             {
                 _solidSdf.Srv.Handle, sandIn.Srv.Handle, velCurr.Srv.Handle
             };
-            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[2]
+            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[6]
             {
-                sandOut.Uav.Handle, _depositGrid.Uav.Handle
+                sandOut.Uav.Handle, _depositGrid.Uav.Handle, null, null, null, _erodeGrid.Uav.Handle
             };
 
             _context.CSSetShader(_sandColumnPackCs, (ID3D11ClassInstance**)null, 0);
             _context.CSSetShaderResources(0, 3, srvs);
-            _context.CSSetUnorderedAccessViews(0, 2, uavs, (uint*)null);
+            _context.CSSetUnorderedAccessViews(0, 6, uavs, (uint*)null);
             _context.Dispatch(GX / 16, 1, GZ / 16);
             UnbindAllCompute();
             _sandIsA = !_sandIsA;
@@ -1092,10 +1127,6 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         BuildCameraMatrices(camPos, target, Vector3.UnitY, 36f * MathF.PI / 180f, aspect, 0.15f, 20.0f,
             out Matrix4x4 viewProj, out Matrix4x4 invViewProj);
 
-        // Slowly breathing wind angle around +X
-        float windYaw = MathF.Sin((float)(_simTime * 0.17 + _seed)) * 0.24f * _gustiness;
-        Vector3 windDir = Vector3.Normalize(new Vector3(MathF.Cos(windYaw), 0.0f, MathF.Sin(windYaw)));
-
         // Dramatic architectural studio key light (high upwind-front-left)
         Vector3 keyLight = Vector3.Normalize(new Vector3(-0.48f, 0.82f, -0.32f));
 
@@ -1108,19 +1139,19 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             Dt = StepDt,
             CameraPos = camPos,
             Exposure = _exposure,
-            WindDir = windDir,
-            WindSpeed = _windSpeed,
+            WindDir = _curWeather.WindDir,
+            WindSpeed = _curWeather.EffectiveWindSpeed,
             KeyLightDir = keyLight,
-            Gustiness = _gustiness,
+            Turbulence = _curWeather.Turbulence,
             PlacedCount = (uint)_scene.Placed.Count,
             ActiveObj = activeObj,
             Palette = (uint)_palette,
             Reading = (uint)_reading,
-            SandRate = _sandRate * sandRamp,
+            SandRate = _sandRate * sandRamp * _curWeather.ExternalSandMult,
             ContourAmount = _contourAmt,
             ReposeStaticTan = MathF.Tan(36.5f * MathF.PI / 180f),
             ReposeDynamicTan = MathF.Tan(31.0f * MathF.PI / 180f),
-            VorticityConf = 3.2f,
+            VorticityConf = _curWeather.VorticityScale,
             BloomStrength = 0.18f,
             BloomThreshold = 1.05f,
             Seed = _seed * 1.37f,
@@ -1128,6 +1159,15 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             GrainCount = GrainCount,
             ContourCount = ContourCount,
             ContourLen = ContourLen,
+            GustJet0 = _curWeather.GustJet0,
+            GustJet1 = _curWeather.GustJet1,
+            SandPlume0 = _curWeather.SandPlume0,
+            SandPlume1 = _curWeather.SandPlume1,
+            WeatherExtra = new Vector4(
+                _curWeather.ScourIntensity,
+                _windSpeed,
+                _prevailingRippleDir.X,
+                _prevailingRippleDir.Y),
         };
 
         PlacedObjectGpu* dst = &p.Obj0;
@@ -1254,7 +1294,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _div.Dispose();
         _presA.Dispose(); _presB.Dispose();
         _sandVolA.Dispose(); _sandVolB.Dispose();
-        _depositGrid.Dispose();
+        _depositGrid.Dispose(); _erodeGrid.Dispose();
         _fluxCard.Dispose(); _fluxDiag.Dispose();
         _sandSdfRaw.Dispose(); _sandSdfSmooth.Dispose();
 

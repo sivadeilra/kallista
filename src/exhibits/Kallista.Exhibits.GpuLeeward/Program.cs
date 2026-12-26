@@ -40,6 +40,7 @@ static class Program
         string reading   = args.Length >= 6 ? args[5] : "Vitrine";
         double sandRate  = args.Length >= 7 && double.TryParse(args[6], System.Globalization.CultureInfo.InvariantCulture, out double sr) ? sr : 1.35;
         string prefix    = args.Length >= 8 ? args[7] : "leeward";
+        string weather   = args.Length >= 9 ? args[8] : "Living World";
 
         string outDir = @"D:\kallista\captures";
         Directory.CreateDirectory(outDir);
@@ -49,6 +50,7 @@ static class Program
         {
             var sketch = new GpuLeewardSketch();
             Configure(sketch, "Ensemble", ensemble);
+            Configure(sketch, "Weather", weather);
             Configure(sketch, "Palette", palette);
             Configure(sketch, "Camera", camera);
             Configure(sketch, "Reading", reading);
@@ -67,22 +69,23 @@ static class Program
             };
             form.Controls.Add(host);
 
-            File.AppendAllText(log, $"[{DateTime.Now:HH:mm:ss}] begin {prefix} ({ensemble} / {palette} / {camera})\n");
+            File.AppendAllText(log, $"[{DateTime.Now:HH:mm:ss}] begin {prefix} ({ensemble} / {weather} / {palette})\n");
             host.ScreenshotSaved += p => File.AppendAllText(log, $"  saved {Path.GetFileName(p)}\n");
 
-            long[] shots = { 25, 280, 650, 1150 };
+            long[] shots = { 220, 560, 860, 1180, 1500 };
             int nextShot = 0;
             host.FrameRendered += f =>
             {
                 if (nextShot < shots.Length && f.FrameCount >= shots[nextShot])
                 {
                     string path = Path.Combine(outDir, $"{prefix}_{shots[nextShot]:0000}.png");
+                    File.AppendAllText(log, $"  frame {f.FrameCount,4}: {sketch.WeatherSummary}\n");
                     host.RequestScreenshot(path);
                     nextShot++;
                 }
                 else if (nextShot >= shots.Length && f.FrameCount >= shots[^1] + 20)
                 {
-                    File.AppendAllText(log, $"  end at frame {f.FrameCount} ({f.DeltaSeconds * 1000.0:0.1} ms/f)\n");
+                    File.AppendAllText(log, $"  end at frame {f.FrameCount}\n");
                     form.Close();
                 }
             };

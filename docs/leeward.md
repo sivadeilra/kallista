@@ -186,16 +186,25 @@ ambient occlusion, and a `64³` `R16_FLOAT` local SDF):
 - **Scene SDF bake (`BakeSolidSdfCS`).** Transforms world voxels into up to six placed
   instances' `64³` local SDFs with exact exterior AABB metric extension in `< 0.2 ms` on
   re-seed.
-- **3-D wind (`FluidAdvectVortCS` → `FluidDivCS` → 14× `FluidJacobiCS` → `FluidProjectCS`).**
-  Immersed-boundary incompressible Navier–Stokes with warm-started pressure, vorticity
-  confinement, breathing gust inflow, two-way solid blocking from growing sand dunes, and
-  64 advected contour ribbons (`ContourStepCS`).
+- **3-D wind (`FluidAdvectVortCS` → `FluidDivCS` → 14× `FluidJacobiCS` → `FluidProjectCS`)
+  and external weather (`WeatherDirector`).** Rather than a uniform wind-tunnel feed, an
+  external atmospheric director transitions non-repeatingly across four regimes:
+  - *Sand Squall* — angled crosswinds (`±32°`) with localized 3-D gust-jet tubes and
+    billowing aeolian sand streamers (`SandPlume0/1`).
+  - *Laminar Calm* — wind slows and curl/turbulence drops near zero so contour ribbons
+    straighten into parallel laminar sheets while lingering silt settles quietly.
+  - *Dry Scouring Gale* — external sand supply drops to zero while high-speed oblique
+    blasts pluck resting grains off exposed rooftops and dune crests (`ErodeGridRW`),
+    scattering and rearranging existing drifts into new leeward wakes.
+  - *Shear Front* — asymmetric half-box velocity jets beside calm pockets, driving large
+    horizontal shear eddies and intermittent sand puffs.
 - **Two-phase aeolian sand (`GrainStepCS` + `SandSlumpFluxCS` + `SandApplyFluxCS` +
-  `SandColumnPackCS`).** `131,072` airborne grains move under quadratic Bagnold drag and
-  gravity, saltating across the frictionless vitrine floor and depositing where obstacles
-  decelerate the flow or on upward stone ledges ($n_y > 0.75$). Resting sand conserves
-  mass across multi-level 3-D overhangs and cascades via hysteretic 8-neighbor avalanches
-  ($\theta_s = 36.5^\circ \to \theta_d = 31^\circ$).
+  `SandColumnPackCS`).** `131,072` airborne grains (`20,480` bijectively mapped to columns
+  for mass-conserving surface scouring via `ErodeGridRW` + `110,592` external plume grains)
+  move under quadratic Bagnold drag and gravity, using absolute physical shear speed to
+  saltate across exposed floor, scour off windward crests during gales, and settle in
+  leeward wakes and upward stone ledges ($n_y > 0.75$). Resting sand cascades via
+  hysteretic 8-neighbor avalanches ($\theta_s = 36.5^\circ \to \theta_d = 31^\circ$).
 - **Coupled rendering.** Full-detail rasterized meshes write HDR color and linear ray
   distance; `SandRayPS` marches a bisection-refined sub-voxel sand SDF (`SandBuildSdfCS` +
   `SandSmoothSdfCS`) against `MeshDistTex` and outputs `SV_Depth` so airborne grains, wind
