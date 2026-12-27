@@ -42,6 +42,9 @@ static class Program
         double sandRate  = args.Length >= 7 && double.TryParse(args[6], System.Globalization.CultureInfo.InvariantCulture, out double sr) ? sr : 1.35;
         string prefix    = args.Length >= 8 ? args[7] : "leeward";
         string weather   = args.Length >= 9 ? args[8] : "Living World";
+        string blurOpt   = args.Length >= 10 ? args[9] : "On";
+        string medium    = args.Length >= 11 ? args[10] : "Sand";
+        string cycle     = args.Length >= 12 ? args[11] : "Tableau Cycle";
 
         string outDir = @"D:\kallista\captures";
         Directory.CreateDirectory(outDir);
@@ -51,7 +54,10 @@ static class Program
         {
             var sketch = new GpuLeewardSketch { EnableLiveAudio = false };
             Configure(sketch, "Ensemble", ensemble);
+            Configure(sketch, "Cycle", cycle);
+            Configure(sketch, "Medium", medium);
             Configure(sketch, "Weather", weather);
+            Configure(sketch, "Motion Blur", blurOpt);
             Configure(sketch, "Palette", palette);
             Configure(sketch, "Camera", camera);
             Configure(sketch, "Reading", reading);
@@ -77,7 +83,7 @@ static class Program
             File.AppendAllText(log, $"[{DateTime.Now:HH:mm:ss}] begin {prefix} ({ensemble} / {weather} / {palette})\n");
             host.ScreenshotSaved += p => File.AppendAllText(log, $"  saved {Path.GetFileName(p)}\n");
 
-            long[] shots = { 120, 480, 860, 1180, 1500 };
+            long[] shots = { 900, 1480, 1800, 2440, 2720 };
             int nextShot = 0;
             host.FrameRendered += f =>
             {

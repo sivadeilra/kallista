@@ -8,6 +8,7 @@ internal enum WeatherRegime
     LaminarCalm = 1,  // Slow, smooth, nearly curl-free laminar flow; minimal incoming sand, gentle settling
     DryGale = 2,      // High-speed sand-free blasts from a shifted angle that scour & rearrange existing drifts
     ShearFront = 3,   // Heterogeneous half-box wind jets, strong eddies, and intermittent sand puffs
+    Exhumation = 4,   // Rare macro-gale sweeping across a wide cross-arc to carve strata & uncover buried forms
 }
 
 internal struct WeatherSnapshot
@@ -15,9 +16,11 @@ internal struct WeatherSnapshot
     public Vector3 WindDir;
     public float EffectiveWindSpeed;
     public float Turbulence;        // 0 = pure laminar, 1 = strongly heterogeneous/eddy-rich
-    public float ExternalSandMult;  // 0 during DryGale, ~0.04 during LaminarCalm, pulsing >1 in SandSquall
-    public float ScourIntensity;    // boosts surface grain re-entrainment during DryGale & gusts
+    public float ExternalSandMult;  // 0 during DryGale/Exhumation, ~0.04 during LaminarCalm, pulsing >1 in SandSquall
+    public float ScourIntensity;    // boosts surface grain re-entrainment during DryGale, Exhumation & gusts
     public float VorticityScale;
+    public float StormMineral;      // [0,1] mineral provenance of the current storm (builds geological strata)
+    public float WindwardExposure;  // [0,1] cumulative windward blast exposure (drives rime frost / burnish)
 
     // Two moving 3-D gust jets on the inflow plane: (centerY, centerZ, radius, speedBoost)
     public Vector4 GustJet0;
@@ -39,6 +42,7 @@ internal sealed class WeatherDirector
     private Random _rng = new(101);
     private WeatherRegime _regime = WeatherRegime.SandSquall;
     private int _completedSqualls;
+    private int _squallsSinceExhumation;
 
     private float _regimeTimer;
     private float _regimeDuration = 7.5f;
@@ -50,6 +54,9 @@ internal sealed class WeatherDirector
     private float _curTurb = 0.45f;
     private float _curSandSupply = 1.0f;
     private float _curScour = 0.25f;
+    private float _curMineral = 0.42f;
+    private float _tgtMineral = 0.42f;
+    private float _windwardExposure;
 
     // Episode targets
     private float _tgtWindMult = 1.05f;
@@ -77,11 +84,16 @@ internal sealed class WeatherDirector
     {
         _rng = new Random(seed * 48611 + 9173);
         _completedSqualls = 0;
+        _squallsSinceExhumation = 0;
+        _windwardExposure = 0f;
 
         // Begin in a brief laminar opening that swells into the first sand squall
         _regime = WeatherRegime.SandSquall;
         _regimeTimer = 0f;
         _regimeDuration = 7.5f + NextFloat(0f, 3.0f);
+
+        _curMineral = 0.38f + NextFloat(-0.08f, 0.08f);
+        _tgtMineral = _curMineral;
 
         _curYaw = NextFloat(-0.26f, 0.26f);
         _tgtYaw = _curYaw;
@@ -105,6 +117,7 @@ internal sealed class WeatherDirector
         // Mode 3: classic steady tunnel if user explicitly chooses it
         if (weatherMode == 3 || gustinessSlider <= 0.02f)
         {
+            _windwardExposure = Math.Clamp(_windwardExposure + dt * 0.025f * (baseWindSpeed / 1.95f), 0f, 1f);
             return new WeatherSnapshot
             {
                 WindDir = Vector3.UnitX,
@@ -113,6 +126,8 @@ internal sealed class WeatherDirector
                 ExternalSandMult = 1.0f,
                 ScourIntensity = 0.15f,
                 VorticityScale = 2.0f,
+                StormMineral = 0.45f,
+                WindwardExposure = _windwardExposure,
                 GustJet0 = new Vector4(0.4f, 0f, 1.5f, 0f),
                 GustJet1 = new Vector4(0.7f, 0f, 1.5f, 0f),
                 SandPlume0 = new Vector4(0.35f, 0f, 0.4f, 0.3f),
@@ -128,8 +143,8 @@ internal sealed class WeatherDirector
         _nextPulseCooldown -= dt;
         if (_regime != WeatherRegime.LaminarCalm && _nextPulseCooldown <= 0f)
         {
-            float intensity = _regime == WeatherRegime.DryGale
-                ? NextFloat(0.55f, 1.05f)
+            float intensity = (_regime == WeatherRegime.DryGale || _regime == WeatherRegime.Exhumation)
+                ? NextFloat(0.65f, 1.15f)
                 : NextFloat(0.30f, 0.80f);
             _gustPulse = MathF.Max(_gustPulse, intensity * gustinessSlider);
 
@@ -166,6 +181,10 @@ internal sealed class WeatherDirector
                 _sandBurstPulse = SmoothTowards(_sandBurstPulse, 0.18f, dt * 1.5f);
         }
 
+        // During Exhumation, slowly sweep the gale angle across a wide cyclonic arc to peel strata from all sides!
+        if (_regime == WeatherRegime.Exhumation)
+            _tgtYaw += MathF.Cos((float)(simTime * 0.45)) * dt * 0.32f;
+
         // Smoothly slew macroscopic weather variables (faster attack during gales, calmer decay into hush)
         float slew = _regime == WeatherRegime.LaminarCalm ? 0.85f : 1.55f;
         _curWindMult   = SmoothTowards(_curWindMult,   _tgtWindMult,   dt * slew);
@@ -174,6 +193,7 @@ internal sealed class WeatherDirector
         _curTurb       = SmoothTowards(_curTurb,       _tgtTurb,       dt * 1.25f);
         _curSandSupply = SmoothTowards(_curSandSupply, _tgtSandSupply, dt * 1.65f);
         _curScour      = SmoothTowards(_curScour,      _tgtScour,      dt * 1.50f);
+        _curMineral    = SmoothTowards(_curMineral,    _tgtMineral,    dt * 2.20f);
 
         // Drift spatial jet cores & sand plumes across the entrance window
         StepWander(ref _jet0Y, ref _jet0Vy, 0.08f, 1.02f, dt);
@@ -202,8 +222,13 @@ internal sealed class WeatherDirector
 
         float turb = Math.Clamp(_curTurb * dynStrength + _gustPulse * 0.35f, 0.02f, 1.25f);
         float sandOut = Math.Clamp(_curSandSupply * (0.45f + 0.55f * _sandBurstPulse), 0f, 2.2f);
-        if (_regime == WeatherRegime.DryGale && _curSandSupply < 0.08f)
-            sandOut = 0f; // Crisp zero-inflow dry scouring blows!
+        if ((_regime == WeatherRegime.DryGale || _regime == WeatherRegime.Exhumation) && _curSandSupply < 0.08f)
+            sandOut = 0f; // Crisp zero-inflow scouring blows!
+
+        // Accumulate progressive windward surface exposure (rime frost in Snow / burnish in Sand)
+        float expRate = (effSpeed / 1.95f) * (0.20f + 0.80f * sandOut) * 0.020f;
+        if (_regime == WeatherRegime.Exhumation) expRate = -0.012f; // deep exhumation strips a little rime back
+        _windwardExposure = Math.Clamp(_windwardExposure + dt * expRate, 0f, 1f);
 
         float jetBoost0 = (_jet0Amp + _gustPulse * 0.85f) * turb;
         float jetBoost1 = (_jet1Amp + _gustPulse * 0.55f) * turb;
@@ -220,8 +245,10 @@ internal sealed class WeatherDirector
             EffectiveWindSpeed = effSpeed,
             Turbulence = turb,
             ExternalSandMult = sandOut,
-            ScourIntensity = Math.Clamp(_curScour + _gustPulse * 0.55f, 0f, 1.4f),
+            ScourIntensity = Math.Clamp(_curScour + _gustPulse * 0.55f, 0f, 1.85f),
             VorticityScale = lerp(1.05f, 4.4f, saturate(turb)),
+            StormMineral = Math.Clamp(_curMineral, 0f, 1f),
+            WindwardExposure = _windwardExposure,
             GustJet0 = new Vector4(_jet0Y, _jet0Z, _jet0R, jetBoost0),
             GustJet1 = new Vector4(_jet1Y, _jet1Z, _jet1R, jetBoost1),
             SandPlume0 = new Vector4(_plume0Y, _plume0Z, p0InvRy, p0InvRz),
@@ -229,46 +256,68 @@ internal sealed class WeatherDirector
         };
     }
 
+    private float NextContrastingMineral()
+    {
+        // Four distinct desert mineral provenances: 0.06 bleached quartz, 0.40 golden silica,
+        // 0.74 red-ochre iron silt, 0.95 dark magnetite/basalt ash — always jump to a contrasting band!
+        ReadOnlySpan<float> bands = stackalloc float[] { 0.06f, 0.40f, 0.74f, 0.95f };
+        int pick = _rng.Next(bands.Length);
+        if (MathF.Abs(bands[pick] - _tgtMineral) < 0.24f)
+            pick = (pick + 2) % bands.Length;
+        return Math.Clamp(bands[pick] + NextFloat(-0.04f, 0.04f), 0.02f, 0.98f);
+    }
+
     private void AdvanceRegime(float gustiness, int weatherMode)
     {
         _regimeTimer = 0f;
         if (_regime == WeatherRegime.SandSquall)
+        {
             _completedSqualls++;
+            _squallsSinceExhumation++;
+        }
 
-        // Choose next distinct atmospheric state with contrast rules (never repeat; alternate energy & calm)
+        // Choose next distinct atmospheric state with contrast rules + periodic Exhumation macro-arc
         WeatherRegime next;
-        if (weatherMode == 1) // "Squall & Scour": high drama between sand squalls and dry scouring gales
+        if (_regime == WeatherRegime.Exhumation)
+        {
+            // Exhumation ALWAYS resolves into a long, contemplative LaminarCalm!
+            next = WeatherRegime.LaminarCalm;
+        }
+        else if (_squallsSinceExhumation >= 3 && _regime != WeatherRegime.LaminarCalm && weatherMode != 2)
+        {
+            // Trigger the Exhumation macro-gale after 3+ burial squalls so long runs breathe between burial & uncovering!
+            next = WeatherRegime.Exhumation;
+            _squallsSinceExhumation = 0;
+        }
+        else if (weatherMode == 1) // "Squall & Scour"
         {
             next = _regime == WeatherRegime.SandSquall ? WeatherRegime.DryGale
                  : (_regime == WeatherRegime.DryGale ? WeatherRegime.LaminarCalm : WeatherRegime.SandSquall);
         }
-        else if (weatherMode == 2) // "Calm & Gusts": long laminar calms punctuated by shear & squalls
+        else if (weatherMode == 2) // "Calm & Gusts"
         {
             next = _regime == WeatherRegime.LaminarCalm
                 ? (_rng.NextDouble() < 0.6 ? WeatherRegime.SandSquall : WeatherRegime.ShearFront)
                 : WeatherRegime.LaminarCalm;
         }
-        else // 0: "Living World" — full non-repeating Markov grammar
+        else // 0: "Living World"
         {
             double r = _rng.NextDouble();
             switch (_regime)
             {
                 case WeatherRegime.SandSquall:
-                    // After laying down sand, either hush into LaminarCalm, hit it with a DryGale to rearrange it, or ShearFront
                     if (r < 0.38) next = WeatherRegime.LaminarCalm;
                     else if (r < 0.76 && _completedSqualls >= 1) next = WeatherRegime.DryGale;
                     else next = WeatherRegime.ShearFront;
                     break;
 
                 case WeatherRegime.LaminarCalm:
-                    // Wake from calm into either a fresh SandSquall, a sudden DryGale (if sand exists), or ShearFront
-                    if (r < 0.52 || _completedSqualls == 0) next = WeatherRegime.SandSquall;
+                    if (r < 0.54 || _completedSqualls == 0) next = WeatherRegime.SandSquall;
                     else if (r < 0.80) next = WeatherRegime.DryGale;
                     else next = WeatherRegime.ShearFront;
                     break;
 
                 case WeatherRegime.DryGale:
-                    // After a fierce dry scouring blow, either settle into LaminarCalm or bring in a fresh SandSquall
                     next = r < 0.55 ? WeatherRegime.LaminarCalm : WeatherRegime.SandSquall;
                     break;
 
@@ -280,53 +329,66 @@ internal sealed class WeatherDirector
             }
         }
 
+        WeatherRegime prev = _regime;
         _regime = next;
 
         switch (next)
         {
             case WeatherRegime.LaminarCalm:
-                // Slow, parallel laminar flow — calm is alive, not frozen
-                _regimeDuration = NextFloat(4.8f, 8.2f);
+                // Longer hush after Exhumation so the freshly carved strata can be admired in stillness
+                _regimeDuration = prev == WeatherRegime.Exhumation ? NextFloat(6.8f, 10.0f) : NextFloat(4.8f, 8.2f);
                 _tgtWindMult = NextFloat(0.40f, 0.58f);
                 _tgtYaw = _curYaw * 0.45f + NextFloat(-0.12f, 0.12f);
                 _tgtPitch = 0.0f;
                 _tgtTurb = 0.03f;
-                _tgtSandSupply = NextFloat(0.02f, 0.07f);
+                _tgtSandSupply = NextFloat(0.02f, 0.06f);
                 _tgtScour = 0.0f;
                 _jet0Amp = 0.04f;
                 _jet1Amp = 0.02f;
                 break;
 
             case WeatherRegime.SandSquall:
-                // Energetic sand-bearing wind from a new external compass bearing
+                // Energetic sand-bearing wind bringing a NEW mineral stratum from a new bearing!
                 _regimeDuration = NextFloat(6.0f, 10.5f);
                 _tgtWindMult = NextFloat(0.95f, 1.38f);
-                _tgtYaw = NextFloat(-0.56f, 0.56f); // up to +-32 deg!
+                _tgtYaw = NextFloat(-0.56f, 0.56f);
                 _tgtPitch = NextFloat(-0.08f, 0.02f);
                 _tgtTurb = NextFloat(0.55f, 0.88f);
                 _tgtSandSupply = NextFloat(1.05f, 1.55f);
-                _tgtScour = NextFloat(0.25f, 0.48f);
+                _tgtScour = NextFloat(0.22f, 0.45f);
+                _tgtMineral = NextContrastingMineral();
                 _jet0Amp = NextFloat(0.45f, 0.85f);
                 _jet1Amp = NextFloat(0.35f, 0.70f);
                 break;
 
             case WeatherRegime.DryGale:
-                // High-speed sand-free wind from an oblique angle to scatter & rearrange existing sand!
                 _regimeDuration = NextFloat(4.2f, 7.2f);
                 _tgtWindMult = NextFloat(1.48f, 1.98f);
-                // Deliberately shift yaw away from current drift axis so the gale attacks exposed flanks!
                 float sign = _curYaw >= 0f ? -1f : 1f;
                 _tgtYaw = sign * NextFloat(0.28f, 0.62f);
-                _tgtPitch = NextFloat(-0.12f, -0.02f); // slight diving downdraft scours rooftops & shoulders!
+                _tgtPitch = NextFloat(-0.12f, -0.02f);
                 _tgtTurb = NextFloat(0.80f, 1.10f);
-                _tgtSandSupply = 0.0f; // ZERO external sand — pure rearrangement of existing sand!
+                _tgtSandSupply = 0.0f;
                 _tgtScour = NextFloat(0.90f, 1.25f);
                 _jet0Amp = NextFloat(0.75f, 1.15f);
                 _jet1Amp = NextFloat(0.55f, 0.95f);
                 break;
 
+            case WeatherRegime.Exhumation:
+                // Sustained deep cross-gale with zero external sand: carves stratified yardangs & uncovers buried bases!
+                _regimeDuration = NextFloat(8.0f, 12.0f);
+                _tgtWindMult = NextFloat(1.80f, 2.25f);
+                float exSign = _curYaw >= 0f ? -1f : 1f;
+                _tgtYaw = exSign * NextFloat(0.68f, 1.05f); // bold 39..60 deg cross-quadrant attack!
+                _tgtPitch = NextFloat(-0.15f, -0.04f);
+                _tgtTurb = NextFloat(0.95f, 1.20f);
+                _tgtSandSupply = 0.0f;
+                _tgtScour = 1.65f;
+                _jet0Amp = 1.25f;
+                _jet1Amp = 1.05f;
+                break;
+
             case WeatherRegime.ShearFront:
-                // Strongly asymmetric half-box shear jet + eddies + intermittent puffs
                 _regimeDuration = NextFloat(4.5f, 7.8f);
                 _tgtWindMult = NextFloat(0.85f, 1.30f);
                 _tgtYaw = NextFloat(-0.52f, 0.52f);
@@ -334,8 +396,9 @@ internal sealed class WeatherDirector
                 _tgtTurb = NextFloat(0.75f, 1.05f);
                 _tgtSandSupply = NextFloat(0.30f, 0.72f);
                 _tgtScour = NextFloat(0.45f, 0.80f);
-                _jet0Amp = NextFloat(0.95f, 1.35f); // one dominant fast lane
-                _jet1Amp = NextFloat(-0.35f, 0.10f); // beside a calm pocket -> strong horizontal vortex shear!
+                _tgtMineral = NextContrastingMineral();
+                _jet0Amp = NextFloat(0.95f, 1.35f);
+                _jet1Amp = NextFloat(-0.35f, 0.10f);
                 break;
         }
     }

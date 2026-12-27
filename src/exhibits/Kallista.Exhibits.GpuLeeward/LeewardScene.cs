@@ -123,7 +123,7 @@ internal sealed unsafe class LeewardScene : IDisposable
         SilkMarshal.ThrowHResult(device.CreateShaderResourceView((ID3D11Resource*)_dummySdfTex.Handle, (ShaderResourceViewDesc*)null, _dummySdfSrv.GetAddressOf()));
     }
 
-    public void Compose(int ensembleIndex, int seed)
+    public void Compose(int ensembleIndex, int seed, Vector2? avoidWitnessXZ = null)
     {
         _placed.Clear();
         var rng = new Random(seed * 7919 + ensembleIndex * 104729 + 17);
@@ -178,7 +178,7 @@ internal sealed unsafe class LeewardScene : IDisposable
                     for (int i = 0; i < scPool.Count; i++)
                     {
                         float h = 0.64f + (float)rng.NextDouble() * 0.18f;
-                        PlaceNonOverlapping(rng, scPool[i], h, i == 0 ? 0f : 2f, preferCenter: i == 0);
+                        PlaceNonOverlapping(rng, scPool[i], h, i == 0 ? 0f : 2f, preferCenter: i == 0, avoidWitnessXZ);
                     }
                 }
                 int platCount = 2 + rng.Next(2); // 2 or 3 solids
@@ -186,7 +186,7 @@ internal sealed unsafe class LeewardScene : IDisposable
                 foreach (var pl in plPool)
                 {
                     float h = 0.27f + (float)rng.NextDouble() * 0.20f;
-                    PlaceNonOverlapping(rng, pl, h, 1f, preferCenter: false);
+                    PlaceNonOverlapping(rng, pl, h, 1f, preferCenter: false, avoidWitnessXZ);
                 }
                 break;
         }
@@ -198,7 +198,7 @@ internal sealed unsafe class LeewardScene : IDisposable
         AddInstance(model, pos, scale, yaw, matKind);
     }
 
-    private void PlaceNonOverlapping(Random rng, GpuModel model, float scale, float matKind, bool preferCenter)
+    private void PlaceNonOverlapping(Random rng, GpuModel model, float scale, float matKind, bool preferCenter, Vector2? avoidWitnessXZ)
     {
         if (_placed.Count >= MaxPlaced) return;
         float r = model.HorizontalRadius * scale;
@@ -213,8 +213,16 @@ internal sealed unsafe class LeewardScene : IDisposable
             float z = ((float)rng.NextDouble() * 2f - 1f) * zRange;
 
             bool ok = true;
+            if (avoidWitnessXZ is Vector2 wit)
+            {
+                float minWitSep = r + 0.20f;
+                float wx = x - wit.X, wz = z - wit.Y;
+                if (wx * wx + wz * wz < minWitSep * minWitSep)
+                    ok = false;
+            }
             foreach (var other in _placed)
             {
+                if (!ok) break;
                 float minSep = r + other.Model.HorizontalRadius * other.Scale + 0.13f;
                 float dx = x - other.Position.X, dz = z - other.Position.Z;
                 if (dx * dx + dz * dz < minSep * minSep)

@@ -198,6 +198,22 @@ ambient occlusion, and a `64³` `R16_FLOAT` local SDF):
     scattering and rearranging existing drifts into new leeward wakes.
   - *Shear Front* — asymmetric half-box velocity jets beside calm pockets, driving large
     horizontal shear eddies and intermittent sand puffs.
+  - *Exhumation* — after every three burial squalls, a sustained zero-inflow cyclonic
+    cross-gale (`39°–60°`) sweeps across the vitrine to carve erosional yardangs, expose
+    buried strata, and uncover plinths before resolving into a long *Laminar Calm*.
+- **Storm stratigraphy & premultiplied RGB volume (`SandVol` `R16G16B16A16_FLOAT` + `SlideVol` `R8_UNORM`).**
+  `SandVol` stores premultiplied mass-albedo `(fill, fill * R, fill * G, fill * B)` so empty
+  and solid boundary cells contribute zero color bleed across hardware trilinear filtering,
+  while `DepositGrid` + `DepositGbGrid` accumulate 24-bit per-grain RGB atomically. Each
+  squall arrives with a contrasting mineral provenance (`0.06` bleached alabaster-quartz,
+  `0.40` golden silica, `0.74` red-ochre iron silt, `0.95` dark magnetite ash; cool powder
+  tints in *Snow* mode), preserving distinct strata inside buried drifts (heightened in the
+  **Strata** reading).
+- **Windward rime/burnish & cloth-on-dune contact.** Progressive windward exposure builds
+  crystalline hoarfrost rime on upwind sculptural brows and ridges in *Snow* mode (like
+  Caesar facing `15°` into the blizzard) and subtle sandblast polish in *Sand* mode;
+  `SampleWindProbesCS` packs live `SandSdf` into `.w` so the drooping *Vexillum* /
+  *Pennant* hem physically rests and drags across tall drifts during calms.
 - **Two-phase aeolian sand (`GrainStepCS` + `SandSlumpFluxCS` + `SandApplyFluxCS` +
   `SandColumnPackCS`).** `131,072` airborne grains (`20,480` bijectively mapped to columns
   for mass-conserving surface scouring via `ErodeGridRW` + `110,592` external plume grains)
@@ -205,6 +221,11 @@ ambient occlusion, and a `64³` `R16_FLOAT` local SDF):
   saltate across exposed floor, scour off windward crests during gales, and settle in
   leeward wakes and upward stone ledges ($n_y > 0.75$). Resting sand cascades via
   hysteretic 8-neighbor avalanches ($\theta_s = 36.5^\circ \to \theta_d = 31^\circ$).
+  A **Medium** switch (*Sand* / *Snow*) swaps tighter ballistic quartz grains for buoyant,
+  helically drifting snowflakes that cling to steeper brows ($\theta_s = 47^\circ$), render
+  with cool winter-blue powder shadows and frost sparkles, and hush quartz-on-stone ticks;
+  an optional **Motion Blur** switch (*On* / *Off*) adds subtle shutter capsules in flight
+  and fall-line micro-smoothing on active avalanches.
 - **Kinetic witnesses & modal soundscape (`WindChime`, `WindBanner`, `LeewardAudio`,
   `SampleWindProbesCS`).** A non-stalling double-buffered GPU probe pass reads 16 live 3-D
   fluid velocities (`DoNotWait` staging) to drive two compliant physical witnesses:
@@ -212,15 +233,44 @@ ambient occlusion, and a `64³` `R16_FLOAT` local SDF):
     suspended `D5–E5–A5–B5–E6`) hung around a double-pendulum walnut striker and hammered
     bronze wind-sail (*tanzaku*). Clapper-to-tube collisions transfer momentum to kick the
     struck tube outward and excite real-time 48 kHz Euler–Bernoulli modal synthesis
-    ($1 : 2.756 : 5.404$ beam partials + ovality beating + wooden tap + FDN gallery reverb)
-    over an ultra-quiet (`-38 dB`) resonator-filtered breath of wind and quartz ticks.
+    ($1 : 2.756 : 5.404$ beam partials + ovality beating + wooden tap + FDN gallery reverb),
+    plus a barely-audible sympathetic aeolian tube resonance (`D4–A4–B4–E5`) in sustained
+    wind and a hushed granular slip (`~1.25 kHz`, driven by live GPU `SlideVol` readback)
+    during active avalanches and monument dissolutions.
   - *Standard* — an XPBD cloth mesh (`22 × 20` structural, shear, and 2-hop bending
     constraints with aerodynamic normal pressure and traveling flutter waves), automatically
     pairing a weathervaning Roman *Vexillum* in oxide-crimson with classical busts and a
     raw unbleached-linen *Pennant* elsewhere.
-- **Coupled rendering.** Full-detail rasterized meshes and dynamic bronze/cloth witnesses
-  write HDR color and linear ray distance; `SandRayPS` marches a bisection-refined sub-voxel
-  sand SDF (`SandBuildSdfCS` + `SandSmoothSdfCS`) against `MeshDistTex` and outputs
-  `SV_Depth` so airborne grains, wind contour ribbons, and the 12 medium-gray vitrine
-  border lines occlude accurately in pure `#000000` space.
+- **Tableau transitions & top-down sand-ification (`BaseSolid`, `DissolveStepCS`,
+  `TableauPhase`).** At the end of a tableau's cycle (*Tableau Cycle* ~58s, *Brisk Cycle*
+  ~18s, *Single Scene*, or on-demand via *Dissolve Now*), external inflow stops and an
+  undulating weathering plane (`DissolveY`) descends slowly from the top of the vitrine to
+  the floor:
+  - As the front crosses each model, `MeshPS` clips above the front (shading backfaces and
+    the 2.8 cm rim with the solid's exact `baseAlbedo` and granular normals so clipped
+    meshes never read hollow) while `DissolveStepCS` opens `_solidSdf` to the wind and
+    `SandColumnPackCS` converts newly crossed `_baseSolid` voxels directly into loose 3-D
+    sand of the **exact same linear RGB color** as that solid (`marbleCol` for statues,
+    `basaltCol` for Platonic solids, `travCol` for travertine), shaded with the unified
+    key/wrap/fill illumination model.
+  - Newly liberated stone-sand immediately avalanches down the remaining solid flanks and
+    peels off in multi-colored windborne plumes, while the **kinetic witnesses** (the
+    wind-chime and cloth standard) remain untouched—ringing and billowing continuously as
+    the dissolved monuments stream past them and standing alone through the swept beat.
+    There is intentionally no reverse "undissolve": the vitrine dips briefly to `#000000`,
+    places all models of the next tableau intact in black space, and fades the new scene in
+    cleanly over `500 ms` so granular dissolution only ever runs in one direction.
+- **Coupled rendering, lengthening light arc & Tyndall dust shafts.** Over each tableau's
+  lifespan, the gallery key light slowly wheels in azimuth and sinks lower (`44° → 25.5°`),
+  warming subtly from cool silver-ivory toward late-afternoon amber right before dissolution
+  while driving a `1024 × 1024` light-space shadow map (`ShadowVS`/`ShadowPS`, including
+  sculptures, basalt polyhedra, bronze wind-chimes, and translucent `0.78`-opacity woven
+  cloth standards), an `80 × 40 × 64` 3-D Beer–Lambert transmittance + sunlit-scatter volume
+  (`AirShadowCS`), half-res Gaussian-smoothed crepuscular Tyndall dust beams (`TyndallPS`,
+  present strictly where dust or snow hangs in sunlit air and `0.0` in clear `#000000`
+  void), and conservative `SandSdf` slip-face self-shadowing with trough ambient occlusion.
+  Full-detail rasterized meshes write HDR color and linear ray distance; `SandRayPS` marches
+  a bisection-refined sub-voxel sand SDF against `MeshDistTex` and outputs `SV_Depth` so
+  airborne grains, wind contour ribbons, and the 12 medium-gray vitrine border lines occlude
+  accurately in pure `#000000` space.
 

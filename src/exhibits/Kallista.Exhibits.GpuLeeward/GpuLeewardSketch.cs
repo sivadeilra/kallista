@@ -29,32 +29,60 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private const int GY = 80;
     private const int GZ = 128;
 
+    private const int AX = 80;
+    private const int AY = 40;
+    private const int AZ = 64;
+    private const int ShadowMapSize = 1024;
+
     private const int GrainCount = 131_072;
     private const int ContourCount = 64;
     private const int ContourLen = 44;
     private const float StepDt = 0.016f;
     private const int JacobiIters = 14;
 
+    private enum TableauPhase
+    {
+        FadeIn,
+        Living,
+        Dissolving,
+        Sweeping,
+        EmptyBeat,
+    }
+
+    private static readonly string[] MediumNames = { "Sand", "Snow" };
+    private static readonly string[] CycleNames = { "Tableau Cycle", "Brisk Cycle", "Single Scene", "Dissolve Now" };
     private static readonly string[] PaletteNames = { "Silica & Marble", "Ochre & Slate", "Volcanic Basalt", "Bone & Ash" };
     private static readonly string[] WeatherNames = { "Living World", "Squall & Scour", "Calm & Gusts", "Steady Tunnel" };
     private static readonly string[] WitnessNames = { "Both", "Chime", "Flag", "None" };
-    private static readonly string[] ReadingNames = { "Vitrine", "Wind Shear", "Avalanche" };
+    private static readonly string[] MotionBlurNames = { "On", "Off" };
+    private static readonly string[] ReadingNames = { "Vitrine", "Strata", "Wind Shear", "Avalanche" };
     private static readonly string[] CameraNames = { "Slow Orbit", "Three-Quarter", "Crosswind", "High Study" };
 
     public string Title => "Kallista · Leeward";
     public bool EnableLiveAudio { get; init; } = true;
 
     internal string WeatherSummary =>
-        $"{_weather.CurrentRegime} spd={_curWeather.EffectiveWindSpeed:0.00} yaw={MathF.Atan2(_curWeather.WindDir.Z, _curWeather.WindDir.X) * 180f / MathF.PI:+0.0;-0.0}° turb={_curWeather.Turbulence:0.00} extSand={_curWeather.ExternalSandMult:0.00} scour={_curWeather.ScourIntensity:0.00} strikes={_totalChimeStrikes}";
+        $"[{_phase}] {_weather.CurrentRegime} spd={_curWeather.EffectiveWindSpeed:0.00} disY={_dissolveY:0.00} fade={_sceneFade:0.00} sweep={_sweepStrength:0.00} strikes={_totalChimeStrikes}";
 
     private int _ensemble;
+    private int _activeEnsemble;
+    private int _cycleMode; // 0=Tableau Cycle, 1=Brisk Cycle, 2=Single Scene, 3=Dissolve Now
+    private bool _isSnow;
     private int _palette;
     private int _weatherMode;
     private int _witnessMode; // 0=Both, 1=Chime, 2=Flag, 3=None
+    private bool _motionBlur = true;
     private int _reading;
     private int _cameraMode;
     private int _seed = 1;
     private int _totalChimeStrikes;
+
+    private TableauPhase _phase = TableauPhase.FadeIn;
+    private float _phaseTimer;
+    private float _dissolveY = 2.0f;
+    private float _prevDissolveY = 2.0f;
+    private float _sceneFade;
+    private float _sweepStrength;
 
     private float _windSpeed = 1.95f;
     private float _gustiness = 0.78f;
@@ -71,6 +99,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private bool _userMovedCam;
 
     private bool _needReset = true;
+    private bool _needMediumClear;
     private double _simTime;
     private double _sceneAge;
     private uint _frameIndex;
@@ -82,7 +111,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private readonly LeewardAudioOutput _audio = new();
     private readonly List<GpuMeshVertex> _dynVerts = new(4096);
     private readonly List<uint> _dynIndices = new(16384);
-    private readonly Vector3[] _latestProbeVel = new Vector3[16];
+    private readonly Vector4[] _latestProbeVelAndSand = new Vector4[16];
     private WeatherSnapshot _curWeather;
     private Vector2 _prevailingRippleDir = new(1f, 0f);
 
@@ -91,6 +120,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
     // Compute shaders
     private ComPtr<ID3D11ComputeShader> _bakeSolidSdfCs;
+    private ComPtr<ID3D11ComputeShader> _dissolveStepCs;
     private ComPtr<ID3D11ComputeShader> _fluidInitCs;
     private ComPtr<ID3D11ComputeShader> _fluidAdvectVortCs;
     private ComPtr<ID3D11ComputeShader> _fluidDivCs;
@@ -107,10 +137,15 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private ComPtr<ID3D11ComputeShader> _sandBuildSdfCs;
     private ComPtr<ID3D11ComputeShader> _sandSmoothSdfCs;
     private ComPtr<ID3D11ComputeShader> _sampleWindProbesCs;
+    private ComPtr<ID3D11ComputeShader> _airClearCs;
+    private ComPtr<ID3D11ComputeShader> _grainSplatAirCs;
+    private ComPtr<ID3D11ComputeShader> _airShadowCs;
 
     // Graphics shaders
     private ComPtr<ID3D11VertexShader> _meshVs;
     private ComPtr<ID3D11PixelShader> _meshPs;
+    private ComPtr<ID3D11VertexShader> _shadowVs;
+    private ComPtr<ID3D11PixelShader> _shadowPs;
     private ComPtr<ID3D11InputLayout> _meshLayout;
     private ComPtr<ID3D11VertexShader> _fullscreenVs;
     private ComPtr<ID3D11PixelShader> _sandRayPs;
@@ -123,6 +158,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private ComPtr<ID3D11PixelShader> _brightPs;
     private ComPtr<ID3D11PixelShader> _blurHPs;
     private ComPtr<ID3D11PixelShader> _blurVPs;
+    private ComPtr<ID3D11PixelShader> _tyndallPs;
     private ComPtr<ID3D11PixelShader> _tonemapPs;
 
     // Pipeline states
@@ -137,17 +173,28 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
     // 3D simulation volumes
     private Volume3D _solidSdf;
+    private Volume3D _baseSolid;
     private Volume3D _velA, _velB;
     private Volume3D _div;
     private Volume3D _presA, _presB;
     private Volume3D _sandVolA, _sandVolB;
+    private Volume3D _slideVolA, _slideVolB;
     private Volume3D _depositGrid;
+    private Volume3D _depositGbGrid;
     private Volume3D _erodeGrid;
     private Volume3D _fluxCard, _fluxDiag;
     private Volume3D _sandSdfRaw, _sandSdfSmooth;
+    private Volume3D _airCountGrid, _airTransVol;
     private bool _velIsA = true;
     private bool _presIsA = true;
     private bool _sandIsA = true;
+
+    // Light-space 1024x1024 shadow map (sculptures, polyhedra, wind-chime & banner)
+    private ComPtr<ID3D11Texture2D> _shadowTex;
+    private ComPtr<ID3D11RenderTargetView> _shadowRtv;
+    private ComPtr<ID3D11ShaderResourceView> _shadowSrv;
+    private ComPtr<ID3D11Texture2D> _shadowDepthTex;
+    private ComPtr<ID3D11DepthStencilView> _shadowDsv;
 
     // Structured buffers for airborne sand & wind contours
     private ComPtr<ID3D11Buffer> _grainBuf;
@@ -186,9 +233,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private ComPtr<ID3D11Texture2D> _depthTex;
     private ComPtr<ID3D11DepthStencilView> _depthDsv;
 
-    private ComPtr<ID3D11Texture2D> _bloomTexA, _bloomTexB;
-    private ComPtr<ID3D11RenderTargetView> _bloomRtvA, _bloomRtvB;
-    private ComPtr<ID3D11ShaderResourceView> _bloomSrvA, _bloomSrvB;
+    private ComPtr<ID3D11Texture2D> _bloomTexA, _bloomTexB, _tyndallTex;
+    private ComPtr<ID3D11RenderTargetView> _bloomRtvA, _bloomRtvB, _tyndallRtv;
+    private ComPtr<ID3D11ShaderResourceView> _bloomSrvA, _bloomSrvB, _tyndallSrv;
     private int _bloomW, _bloomH;
 
     private struct Volume3D
@@ -209,6 +256,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     {
         public Matrix4x4 ViewProj;
         public Matrix4x4 InvViewProj;
+        public Matrix4x4 LightViewProj;
 
         public Vector2 Resolution;
         public float Time;
@@ -247,7 +295,10 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         public Vector4 GustJet1;
         public Vector4 SandPlume0;
         public Vector4 SandPlume1;
-        public Vector4 WeatherExtra; // .x = ScourIntensity, .y = BaseWindSpeed, .zw = prevailing ripple XZ
+        public Vector4 WeatherExtra;     // .x = ScourIntensity, .y = BaseWindSpeed, .zw = prevailing ripple XZ
+        public Vector4 RenderExtra;      // .x = MotionBlur, .y = IsSnow, .z = StormMineral, .w = WindwardExposure
+        public Vector4 TransitionParams; // .x = DissolveY, .y = PrevDissolveY, .z = SceneFade, .w = SweepStrength
+        public Vector4 KeyColorAndArc;   // .xyz = live KeyLightColor, .w = LightArc [0,1]
 
         public PlacedObjectGpu Obj0;
         public PlacedObjectGpu Obj1;
@@ -264,7 +315,26 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             Name = "Ensemble",
             Choices = LeewardScene.EnsembleNames,
             DefaultIndex = 0,
-            OnSelected = i => { _ensemble = i; _seed++; _needReset = true; }
+            OnSelected = i => { _ensemble = i; _activeEnsemble = i; _seed++; _needReset = true; }
+        },
+        new SketchOption
+        {
+            Name = "Cycle",
+            Choices = CycleNames,
+            DefaultIndex = 0,
+            OnSelected = i =>
+            {
+                _cycleMode = i;
+                if (i == 3 && (_phase == TableauPhase.Living || _phase == TableauPhase.FadeIn))
+                    BeginDissolve();
+            }
+        },
+        new SketchOption
+        {
+            Name = "Medium",
+            Choices = MediumNames,
+            DefaultIndex = 0,
+            OnSelected = i => { bool snow = (i == 1); if (snow != _isSnow) { _isSnow = snow; _needMediumClear = true; } }
         },
         new SketchOption
         {
@@ -279,6 +349,13 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             Choices = WitnessNames,
             DefaultIndex = 0,
             OnSelected = i => _witnessMode = i
+        },
+        new SketchOption
+        {
+            Name = "Motion Blur",
+            Choices = MotionBlurNames,
+            DefaultIndex = 0,
+            OnSelected = i => _motionBlur = (i == 0)
         },
         new SketchOption
         {
@@ -388,8 +465,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     {
         string src = LeewardShaders.Source;
 
-        _bakeSolidSdfCs   = MakeCs(ctx, src, "BakeSolidSdfCS");
-        _fluidInitCs      = MakeCs(ctx, src, "FluidInitCS");
+        _bakeSolidSdfCs      = MakeCs(ctx, src, "BakeSolidSdfCS");
+        _dissolveStepCs      = MakeCs(ctx, src, "DissolveStepCS");
+        _fluidInitCs         = MakeCs(ctx, src, "FluidInitCS");
         _fluidAdvectVortCs= MakeCs(ctx, src, "FluidAdvectVortCS");
         _fluidDivCs       = MakeCs(ctx, src, "FluidDivCS");
         _fluidJacobiCs    = MakeCs(ctx, src, "FluidJacobiCS");
@@ -405,6 +483,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _sandBuildSdfCs      = MakeCs(ctx, src, "SandBuildSdfCS");
         _sandSmoothSdfCs     = MakeCs(ctx, src, "SandSmoothSdfCS");
         _sampleWindProbesCs  = MakeCs(ctx, src, "SampleWindProbesCS");
+        _airClearCs          = MakeCs(ctx, src, "AirClearCS");
+        _grainSplatAirCs     = MakeCs(ctx, src, "GrainSplatAirCS");
+        _airShadowCs         = MakeCs(ctx, src, "AirShadowCS");
 
         byte[] meshVsBytes = ctx.Compile(src, "MeshVS", "vs_5_0", "leeward");
         fixed (byte* p = meshVsBytes)
@@ -434,11 +515,13 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         }
 
         _fullscreenVs = MakeVs(ctx, src, "FullscreenVS");
+        _shadowVs     = MakeVs(ctx, src, "ShadowVS");
         _grainVs      = MakeVs(ctx, src, "GrainVS");
         _contourVs    = MakeVs(ctx, src, "ContourVS");
         _boxVs        = MakeVs(ctx, src, "BoxVS");
 
         _meshPs    = MakePs(ctx, src, "MeshPS");
+        _shadowPs  = MakePs(ctx, src, "ShadowPS");
         _sandRayPs = MakePs(ctx, src, "SandRayPS");
         _grainPs   = MakePs(ctx, src, "GrainPS");
         _contourPs = MakePs(ctx, src, "ContourPS");
@@ -446,6 +529,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _brightPs  = MakePs(ctx, src, "BrightPS");
         _blurHPs   = MakePs(ctx, src, "BlurHPS");
         _blurVPs   = MakePs(ctx, src, "BlurVPS");
+        _tyndallPs = MakePs(ctx, src, "TyndallPS");
         _tonemapPs = MakePs(ctx, src, "TonemapPS");
     }
 
@@ -538,8 +622,8 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         blend.RenderTarget[0].RenderTargetWriteMask = (byte)ColorWriteEnable.All;
         SilkMarshal.ThrowHResult(_device.CreateBlendState(&blend, _alphaBlend.GetAddressOf()));
 
-        // Structured buffers: Grains (32 bytes each) and Contours (16 bytes each)
-        CreateStructuredBuffer(GrainCount, 32, out _grainBuf, out _grainSrv, out _grainUav);
+        // Structured buffers: Grains (48 bytes each: Pos, Active, Vel, Seed, Albedo, Pad) and Contours (16 bytes each)
+        CreateStructuredBuffer(GrainCount, 48, out _grainBuf, out _grainSrv, out _grainUav);
         CreateStructuredBuffer(ContourCount * ContourLen, 16, out _contourBuf, out _contourSrv, out _contourUav);
 
         // 16-point 3D fluid velocity probe buffers (dynamic input SRV -> GPU UAV -> double-buffered staging)
@@ -618,27 +702,45 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     private void CreateSimulationVolumes()
     {
         _solidSdf      = CreateVol(Format.FormatR16Float);
+        _baseSolid     = CreateVol(Format.FormatR16G16Float);
         _velA          = CreateVol(Format.FormatR16G16B16A16Float);
         _velB          = CreateVol(Format.FormatR16G16B16A16Float);
         _div           = CreateVol(Format.FormatR16Float);
         _presA         = CreateVol(Format.FormatR16Float);
         _presB         = CreateVol(Format.FormatR16Float);
-        _sandVolA      = CreateVol(Format.FormatR16G16Float);
-        _sandVolB      = CreateVol(Format.FormatR16G16Float);
+        _sandVolA      = CreateVol(Format.FormatR16G16B16A16Float);
+        _sandVolB      = CreateVol(Format.FormatR16G16B16A16Float);
+        _slideVolA     = CreateVol(Format.FormatR8Unorm);
+        _slideVolB     = CreateVol(Format.FormatR8Unorm);
         _depositGrid   = CreateVol(Format.FormatR32Uint);
+        _depositGbGrid = CreateVol(Format.FormatR32Uint);
         _erodeGrid     = CreateVol(Format.FormatR32Uint);
         _fluxCard      = CreateVol(Format.FormatR16G16B16A16Float);
         _fluxDiag      = CreateVol(Format.FormatR16G16B16A16Float);
         _sandSdfRaw    = CreateVol(Format.FormatR16Float);
         _sandSdfSmooth = CreateVol(Format.FormatR16Float);
+        _airCountGrid  = CreateVol(Format.FormatR32Uint, AX, AY, AZ);
+        _airTransVol   = CreateVol(Format.FormatR8G8Unorm, AX, AY, AZ);
+
+        _shadowTex = CreateTex2D(ShadowMapSize, ShadowMapSize, Format.FormatR32G32Float, out _shadowRtv, out _shadowSrv);
+        var sdDesc = new Texture2DDesc
+        {
+            Width = ShadowMapSize, Height = ShadowMapSize, MipLevels = 1, ArraySize = 1,
+            Format = Format.FormatD32Float,
+            SampleDesc = new SampleDesc(1, 0),
+            Usage = Usage.Default,
+            BindFlags = (uint)BindFlag.DepthStencil,
+        };
+        SilkMarshal.ThrowHResult(_device.CreateTexture2D(&sdDesc, (SubresourceData*)null, _shadowDepthTex.GetAddressOf()));
+        SilkMarshal.ThrowHResult(_device.CreateDepthStencilView((ID3D11Resource*)_shadowDepthTex.Handle, (DepthStencilViewDesc*)null, _shadowDsv.GetAddressOf()));
     }
 
-    private Volume3D CreateVol(Format fmt)
+    private Volume3D CreateVol(Format fmt, int wx = GX, int wy = GY, int wz = GZ)
     {
         var v = new Volume3D();
         var desc = new Texture3DDesc
         {
-            Width = GX, Height = GY, Depth = GZ,
+            Width = (uint)wx, Height = (uint)wy, Depth = (uint)wz,
             MipLevels = 1,
             Format = fmt,
             Usage = Usage.Default,
@@ -672,8 +774,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
         _bloomW = Math.Max(1, (w + 1) / 2);
         _bloomH = Math.Max(1, (h + 1) / 2);
-        _bloomTexA = CreateTex2D(_bloomW, _bloomH, Format.FormatR16G16B16A16Float, out _bloomRtvA, out _bloomSrvA);
-        _bloomTexB = CreateTex2D(_bloomW, _bloomH, Format.FormatR16G16B16A16Float, out _bloomRtvB, out _bloomSrvB);
+        _bloomTexA  = CreateTex2D(_bloomW, _bloomH, Format.FormatR16G16B16A16Float, out _bloomRtvA, out _bloomSrvA);
+        _bloomTexB  = CreateTex2D(_bloomW, _bloomH, Format.FormatR16G16B16A16Float, out _bloomRtvB, out _bloomSrvB);
+        _tyndallTex = CreateTex2D(_bloomW, _bloomH, Format.FormatR16G16B16A16Float, out _tyndallRtv, out _tyndallSrv);
     }
 
     private ComPtr<ID3D11Texture2D> CreateTex2D(
@@ -716,11 +819,19 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
         if (_needReset)
         {
-            ResetScene(ctx);
+            ResetScene(ctx, fullInit: true);
             _needReset = false;
+            _needMediumClear = false;
+        }
+        else if (_needMediumClear)
+        {
+            ClearMediumOnly();
+            _needMediumClear = false;
         }
 
         _curWeather = _weather.Step(StepDt, _simTime, _windSpeed, _gustiness, _weatherMode);
+        StepTableauLifecycle(ctx);
+
         // Prevailing ripple axis slowly slews toward active wind direction when wind is strong enough to move grains
         if (_curWeather.EffectiveWindSpeed > 1.35f)
         {
@@ -730,6 +841,9 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
         UpdateConstantBuffer(ctx, activeObj: 0, sandRamp: SmoothSandEntryRamp());
         BindConstantBufferAllStages();
+
+        if (_phase == TableauPhase.Dissolving || (_phase == TableauPhase.Sweeping && _phaseTimer < StepDt * 2.5f))
+            StepDissolveGpu();
 
         StepFluid();
         SampleAndStepWitnesses( !frame.DeltaSeconds.Equals(0.0) );
@@ -744,6 +858,130 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
     private bool HasChime => _witnessMode == 0 || _witnessMode == 1;
     private bool HasBanner => _witnessMode == 0 || _witnessMode == 2;
+    private bool HasStaticMeshes => _phase != TableauPhase.Sweeping && _phase != TableauPhase.EmptyBeat;
+
+    private void BeginDissolve()
+    {
+        _phase = TableauPhase.Dissolving;
+        _phaseTimer = 0f;
+        _dissolveY = 0.98f;
+        _prevDissolveY = 0.98f;
+        _sceneFade = 1.0f;
+    }
+
+    private void StepTableauLifecycle(GpuContext ctx)
+    {
+        _phaseTimer += StepDt;
+
+        switch (_phase)
+        {
+            case TableauPhase.FadeIn:
+                // Models are placed complete & intact in black space, then fade in quickly over 500 ms
+                _dissolveY = 2.0f;
+                _prevDissolveY = 2.0f;
+                _sweepStrength = 0f;
+                float uIn = Math.Clamp((_phaseTimer - 0.06f) / 0.50f, 0f, 1f);
+                _sceneFade = uIn * uIn * (3f - 2f * uIn);
+                if (_phaseTimer >= 0.56f)
+                {
+                    _sceneFade = 1.0f;
+                    _phase = TableauPhase.Living;
+                    _phaseTimer = 0f;
+                }
+                break;
+
+            case TableauPhase.Living:
+                _dissolveY = 2.0f;
+                _prevDissolveY = 2.0f;
+                _sceneFade = 1.0f;
+                _sweepStrength = 0f;
+                if (_cycleMode == 0 || _cycleMode == 1 || _cycleMode == 3)
+                {
+                    float holdSecs = _cycleMode == 1 ? 18.0f : (_cycleMode == 3 ? 0.2f : 58.0f);
+                    if (_phaseTimer >= holdSecs)
+                    {
+                        if (_cycleMode == 3) _cycleMode = 0; // resume normal Tableau Cycle after on-demand dissolve
+                        BeginDissolve();
+                    }
+                }
+                break;
+
+            case TableauPhase.Dissolving:
+                _prevDissolveY = _dissolveY;
+                _dissolveY -= StepDt * 0.100f; // ~10.6s stately top-down sand-ification from y=0.98 down to -0.08
+                _sceneFade = 1.0f;
+                float disFrac = Math.Clamp((0.98f - _dissolveY) / 1.06f, 0f, 1f);
+
+                // Stop external sand and build a brisk dissolution breeze that peels plumes off the crumbling rims
+                _curWeather.ExternalSandMult = 0f;
+                _curWeather.EffectiveWindSpeed = MathF.Max(_curWeather.EffectiveWindSpeed, _windSpeed * (1.20f + 0.45f * disFrac));
+                _curWeather.Turbulence = MathF.Max(_curWeather.Turbulence, 0.65f);
+                _sweepStrength = 0.20f + 0.48f * disFrac;
+
+                if (_dissolveY <= -0.08f)
+                {
+                    _dissolveY = -0.12f;
+                    _phase = TableauPhase.Sweeping;
+                    _phaseTimer = 0f;
+                }
+                break;
+
+            case TableauPhase.Sweeping:
+                _prevDissolveY = -0.12f;
+                _dissolveY = -0.12f;
+                _sceneFade = 1.0f;
+                float sweepFrac = Math.Clamp(_phaseTimer / 9.6f, 0f, 1f);
+
+                // Unobstructed clearing gale blows all dissolved statue & dune sand out the downwind wireframe border
+                float sweepYaw = MathF.Sin(_phaseTimer * 0.65f) * 0.24f;
+                _curWeather.WindDir = Vector3.Normalize(new Vector3(MathF.Cos(sweepYaw), -0.03f, MathF.Sin(sweepYaw)));
+                _curWeather.EffectiveWindSpeed = _windSpeed * (1.90f + 0.35f * MathF.Sin(sweepFrac * MathF.PI));
+                _curWeather.ExternalSandMult = 0f;
+                _curWeather.Turbulence = 0.85f;
+                _curWeather.ScourIntensity = 1.85f;
+                _sweepStrength = Math.Clamp(0.70f + sweepFrac * 0.30f, 0.70f, 1.0f);
+
+                if (_phaseTimer >= 9.6f)
+                {
+                    _phase = TableauPhase.EmptyBeat;
+                    _phaseTimer = 0f;
+                }
+                break;
+
+            case TableauPhase.EmptyBeat:
+                // Quiet breath in the swept vitrine, then dip to pure black so the next tableau can be placed intact
+                _curWeather.ExternalSandMult = 0f;
+                _curWeather.EffectiveWindSpeed = _windSpeed * 0.52f;
+                _curWeather.Turbulence = 0.04f;
+                _sweepStrength = 1.0f;
+
+                float uOut = Math.Clamp((_phaseTimer - 0.95f) / 0.40f, 0f, 1f);
+                _sceneFade = 1.0f - uOut * uOut * (3f - 2f * uOut);
+
+                if (_phaseTimer >= 1.50f)
+                {
+                    _seed++;
+                    _activeEnsemble = (_activeEnsemble + 1) % 5; // cycle seamlessly across the 5 tableaux
+                    ResetScene(ctx, fullInit: false);
+                }
+                break;
+        }
+    }
+
+    private void StepDissolveGpu()
+    {
+        UnbindAllCompute();
+        ID3D11ShaderResourceView* baseSrv = _baseSolid.Srv.Handle;
+        ID3D11UnorderedAccessView* solidUav = _solidSdf.Uav.Handle;
+        _context.CSSetShader(_dissolveStepCs, (ID3D11ClassInstance**)null, 0);
+        _context.CSSetShaderResources(14, 1, &baseSrv);
+        _context.CSSetUnorderedAccessViews(0, 1, &solidUav, (uint*)null);
+        _context.Dispatch(GX / 8, GY / 8, GZ / 8);
+
+        ID3D11ShaderResourceView* nullSrv = null;
+        _context.CSSetShaderResources(14, 1, &nullSrv);
+        UnbindAllCompute();
+    }
 
     private void SampleAndStepWitnesses(bool _)
     {
@@ -763,20 +1001,27 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _context.Unmap((ID3D11Resource*)_probePtsBuf.Handle, 0);
 
         ref Volume3D velCurr = ref (_velIsA ? ref _velA : ref _velB);
+        ref Volume3D slideCurr = ref (_sandIsA ? ref _slideVolA : ref _slideVolB);
         ID3D11ShaderResourceView* velSrv = velCurr.Srv.Handle;
+        ID3D11ShaderResourceView* sandSdfSrv = _sandSdfSmooth.Srv.Handle;
         ID3D11ShaderResourceView* ptsSrv = _probePtsSrv.Handle;
+        ID3D11ShaderResourceView* slideSrv = slideCurr.Srv.Handle;
         ID3D11UnorderedAccessView* pUav = _probeVelUav.Handle;
 
         _context.CSSetShader(_sampleWindProbesCs, (ID3D11ClassInstance**)null, 0);
         _context.CSSetShaderResources(2, 1, &velSrv);
+        _context.CSSetShaderResources(5, 1, &sandSdfSrv);
         _context.CSSetShaderResources(13, 1, &ptsSrv);
+        _context.CSSetShaderResources(15, 1, &slideSrv);
         _context.CSSetUnorderedAccessViews(6, 1, &pUav, (uint*)null);
         _context.Dispatch(1, 1, 1);
 
         ID3D11ShaderResourceView* nullSrv = null;
         ID3D11UnorderedAccessView* nullUav = null;
         _context.CSSetShaderResources(2, 1, &nullSrv);
+        _context.CSSetShaderResources(5, 1, &nullSrv);
         _context.CSSetShaderResources(13, 1, &nullSrv);
+        _context.CSSetShaderResources(15, 1, &nullSrv);
         _context.CSSetUnorderedAccessViews(6, 1, &nullUav, (uint*)null);
 
         // Double-buffered async staging readback (zero GPU stall via DoNotWait!)
@@ -793,17 +1038,19 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             {
                 Vector4* srcVel = (Vector4*)mapOut.PData;
                 for (int i = 0; i < ProbeCount; i++)
-                    _latestProbeVel[i] = new Vector3(srcVel[i].X, srcVel[i].Y, srcVel[i].Z);
+                    _latestProbeVelAndSand[i] = srcVel[i];
                 _context.Unmap((ID3D11Resource*)readStage.Handle, 0);
             }
         }
         _probeStageWriteA = !_probeStageWriteA;
         _probeStageReady = true;
 
-        // 2. Step Wind-Chime pendulum mechanics + modal strike synthesis
+        // 2. Step Wind-Chime pendulum mechanics + modal strike synthesis (witnesses endure through dissolution & sweep!)
         if (HasChime)
         {
-            _chime.Step(StepDt, _latestProbeVel[0], _latestProbeVel[1], _curWeather.Turbulence,
+            Vector3 wSail = new(_latestProbeVelAndSand[0].X, _latestProbeVelAndSand[0].Y, _latestProbeVelAndSand[0].Z);
+            Vector3 wRing = new(_latestProbeVelAndSand[1].X, _latestProbeVelAndSand[1].Y, _latestProbeVelAndSand[1].Z);
+            _chime.Step(StepDt, wSail, wRing, _curWeather.Turbulence,
                 (tube, impactSpd, pan) =>
                 {
                     _totalChimeStrikes++;
@@ -811,96 +1058,55 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
                 });
         }
 
-        // 3. Step XPBD Cloth Banner (Roman Vexillum or Minimalist Pennant)
+        // 3. Step XPBD Cloth Banner (wind velocity in .xyz + live 3-D sand drift SDF in .w!)
         if (HasBanner)
         {
-            ReadOnlySpan<Vector3> clothWind = _latestProbeVel.AsSpan(2, 12);
-            _banner.Step(StepDt, clothWind, _curWeather.Turbulence);
+            ReadOnlySpan<Vector4> clothProbes = _latestProbeVelAndSand.AsSpan(2, 12);
+            _banner.Step(StepDt, clothProbes, _curWeather.Turbulence);
         }
 
-        // 4. Update subtle wind breath & silica grain whisper on the synthesizer
-        float sandActivity = Math.Clamp(
-            SmoothSandEntryRamp() * (_curWeather.ExternalSandMult * 0.7f + _curWeather.ScourIntensity * 0.55f) * (_sandRate / 1.25f),
+        // 4. Update subtle wind breath, sympathetic aeolian tube hum, silica patter & avalanche/dissolution slip!
+        float activeGrainFlow = MathF.Max(SmoothSandEntryRamp(), _sweepStrength * 0.65f);
+        float sandActivity = (_isSnow || _phase == TableauPhase.EmptyBeat) ? 0f : Math.Clamp(
+            activeGrainFlow * (_curWeather.ExternalSandMult * 0.7f + _curWeather.ScourIntensity * 0.55f + _sweepStrength * 0.45f) * (_sandRate / 1.25f),
             0f, 1.5f);
+        float gpuSlide = Math.Clamp(_latestProbeVelAndSand[14].W * 5.0f, 0f, 1.15f);
+        float dissolveSlip = _phase == TableauPhase.Dissolving ? 0.55f : 0f;
+        float slipActivity = _phase == TableauPhase.EmptyBeat ? 0f : Math.Clamp((gpuSlide + dissolveSlip) * (_isSnow ? 0.45f : 1.0f), 0f, 1.35f);
+
         _audio.Synth.SetAtmosphere(
             _curWeather.EffectiveWindSpeed,
             _curWeather.Turbulence,
             sandActivity,
+            slipActivity,
+            chimePresent: HasChime,
             enabled: _witnessMode != 3);
     }
 
     private float SmoothSandEntryRamp()
     {
-        // First ~1.2s lets wind & contour lines establish around the bare sculptures before sand blows in
-        return Math.Clamp((float)((_sceneAge - 0.9) / 1.4), 0f, 1f);
+        if (_phase != TableauPhase.Living && _phase != TableauPhase.FadeIn)
+            return 0f;
+        // Let the new tableau fade in over 500ms & wind contours establish around bare stone before sand blows in
+        return Math.Clamp((float)((_sceneAge - 1.2) / 1.4), 0f, 1f);
     }
 
-    private void ResetScene(GpuContext ctx)
+    private void ClearMediumOnly()
     {
-        _scene.Compose(_ensemble, _seed);
-        _weather.Reset(_seed);
-        _curWeather = _weather.Step(StepDt, _simTime, _windSpeed, _gustiness, _weatherMode);
-        _prevailingRippleDir = Vector2.Normalize(new Vector2(_curWeather.WindDir.X, _curWeather.WindDir.Z) + new Vector2(1e-5f, 0f));
-
-        var placementRng = new Random(_seed * 31337 + 19);
-        _chime.Reset(_scene.Placed, placementRng);
-        _banner.Reset(_scene.Placed, _chime.CeilingAnchor, placementRng);
-        _totalChimeStrikes = 0;
-        _probeStageReady = false;
-        Vector3 initWind = _curWeather.WindDir * _curWeather.EffectiveWindSpeed;
-        Array.Fill(_latestProbeVel, initWind);
-
-        _sceneAge = 0.0;
-        _velIsA = true;
-        _presIsA = true;
-        _sandIsA = true;
-
-        UpdateConstantBuffer(ctx, activeObj: 0, sandRamp: 0f);
-        BindConstantBufferAllStages();
-
-        // 1. Clear sand volumes
         UnbindAllCompute();
-        ID3D11UnorderedAccessView** clearUavs = stackalloc ID3D11UnorderedAccessView*[6]
+        ID3D11UnorderedAccessView** clearUavs = stackalloc ID3D11UnorderedAccessView*[8]
         {
-            _sandVolA.Uav.Handle, _depositGrid.Uav.Handle, null, null, _sandSdfSmooth.Uav.Handle, _erodeGrid.Uav.Handle
+            _sandVolA.Uav.Handle, _depositGrid.Uav.Handle, null, null, _sandSdfSmooth.Uav.Handle,
+            _erodeGrid.Uav.Handle, _slideVolA.Uav.Handle, _depositGbGrid.Uav.Handle
         };
         _context.CSSetShader(_sandClearCs, (ID3D11ClassInstance**)null, 0);
-        _context.CSSetUnorderedAccessViews(0, 6, clearUavs, (uint*)null);
+        _context.CSSetUnorderedAccessViews(0, 8, clearUavs, (uint*)null);
         _context.Dispatch(GX / 8, GY / 8, GZ / 8);
 
         clearUavs[0] = _sandVolB.Uav.Handle;
         clearUavs[4] = _sandSdfRaw.Uav.Handle;
-        _context.CSSetUnorderedAccessViews(0, 6, clearUavs, (uint*)null);
-        _context.Dispatch(GX / 8, GY / 8, GZ / 8);
-        UnbindAllCompute();
-
-        // 2. Bake global 160x80x128 solid SDF from placed sculptures & Platonic solids
-        ID3D11ShaderResourceView** objSrvs = stackalloc ID3D11ShaderResourceView*[6];
-        for (int i = 0; i < 6; i++)
-        {
-            objSrvs[i] = i < _scene.Placed.Count
-                ? _scene.Placed[i].Model.SdfSrv.Handle
-                : _scene.DummySdfSrv.Handle;
-        }
-        ID3D11UnorderedAccessView* solidUav = _solidSdf.Uav.Handle;
-        _context.CSSetShader(_bakeSolidSdfCs, (ID3D11ClassInstance**)null, 0);
-        _context.CSSetShaderResources(0, 6, objSrvs);
-        _context.CSSetUnorderedAccessViews(0, 1, &solidUav, (uint*)null);
-        _context.Dispatch(GX / 8, GY / 8, GZ / 8);
-        UnbindAllCompute();
-
-        // 3. Initialize wind field, grains, and contour filaments
-        ID3D11ShaderResourceView** initSrvs = stackalloc ID3D11ShaderResourceView*[2]
-        {
-            _solidSdf.Srv.Handle, _sandVolA.Srv.Handle
-        };
-        ID3D11UnorderedAccessView** initUavs = stackalloc ID3D11UnorderedAccessView*[3]
-        {
-            _velA.Uav.Handle, null, _presA.Uav.Handle
-        };
-        _context.CSSetShader(_fluidInitCs, (ID3D11ClassInstance**)null, 0);
-        _context.CSSetShaderResources(0, 2, initSrvs);
-        _context.CSSetUnorderedAccessViews(0, 3, initUavs, (uint*)null);
+        clearUavs[6] = _slideVolB.Uav.Handle;
+        _context.CSSetUnorderedAccessViews(0, 8, clearUavs, (uint*)null);
         _context.Dispatch(GX / 8, GY / 8, GZ / 8);
         UnbindAllCompute();
 
@@ -908,21 +1114,126 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _context.CSSetShader(_grainInitCs, (ID3D11ClassInstance**)null, 0);
         _context.CSSetUnorderedAccessViews(0, 1, &gUav, (uint*)null);
         _context.Dispatch((GrainCount + 255) / 256, 1, 1);
+        UnbindAllCompute();
+    }
 
-        ID3D11UnorderedAccessView* cUav = _contourUav.Handle;
-        _context.CSSetShader(_contourInitCs, (ID3D11ClassInstance**)null, 0);
-        _context.CSSetUnorderedAccessViews(0, 1, &cUav, (uint*)null);
-        _context.Dispatch((ContourCount + 63) / 64, 1, 1);
+    private void ResetScene(GpuContext ctx, bool fullInit)
+    {
+        if (fullInit) _activeEnsemble = _ensemble;
+        _scene.Compose(_activeEnsemble, _seed);
+        _weather.Reset(_seed);
+        _curWeather = _weather.Step(StepDt, _simTime, _windSpeed, _gustiness, _weatherMode);
+        _prevailingRippleDir = Vector2.Normalize(new Vector2(_curWeather.WindDir.X, _curWeather.WindDir.Z) + new Vector2(1e-5f, 0f));
+
+        // Because the vitrine is pure #000000 black whenever ResetScene runs, compose the scene's
+        // paired witness (Roman Vexillum vs linen Pennant) cleanly before the 500 ms fade-in!
+        var placementRng = new Random(_seed * 31337 + 19);
+        _chime.Reset(_scene.Placed, placementRng);
+        _banner.Reset(_scene.Placed, _chime.CeilingAnchor, placementRng);
+        if (fullInit) _totalChimeStrikes = 0;
+        _probeStageReady = false;
+        Vector4 initProbe = new(_curWeather.WindDir * _curWeather.EffectiveWindSpeed, 10f);
+        Array.Fill(_latestProbeVelAndSand, initProbe);
+
+        _sceneAge = 0.0;
+        _phase = TableauPhase.FadeIn;
+        _phaseTimer = 0f;
+        _dissolveY = 2.0f;
+        _prevDissolveY = 2.0f;
+        _sceneFade = 0.0f; // start in pure #000000 black, then fade in quickly over 500 ms!
+        _sweepStrength = 0f;
+        if (fullInit)
+        {
+            _velIsA = true;
+            _presIsA = true;
+        }
+        _sandIsA = true;
+
+        UpdateConstantBuffer(ctx, activeObj: 0, sandRamp: 0f);
+        BindConstantBufferAllStages();
+
+        // 1. Clear sand volumes
+        UnbindAllCompute();
+        ID3D11UnorderedAccessView** clearUavs = stackalloc ID3D11UnorderedAccessView*[8]
+        {
+            _sandVolA.Uav.Handle, _depositGrid.Uav.Handle, null, null, _sandSdfSmooth.Uav.Handle,
+            _erodeGrid.Uav.Handle, _slideVolA.Uav.Handle, _depositGbGrid.Uav.Handle
+        };
+        _context.CSSetShader(_sandClearCs, (ID3D11ClassInstance**)null, 0);
+        _context.CSSetUnorderedAccessViews(0, 8, clearUavs, (uint*)null);
+        _context.Dispatch(GX / 8, GY / 8, GZ / 8);
+
+        clearUavs[0] = _sandVolB.Uav.Handle;
+        clearUavs[4] = _sandSdfRaw.Uav.Handle;
+        clearUavs[6] = _slideVolB.Uav.Handle;
+        _context.CSSetUnorderedAccessViews(0, 8, clearUavs, (uint*)null);
+        _context.Dispatch(GX / 8, GY / 8, GZ / 8);
         UnbindAllCompute();
 
-        // 4. Pre-warm wind solver & contour streamlines for 24 steps so flow around sculptures is alive immediately
-        for (int w = 0; w < 24; w++)
+        // 2. Bake global 160x80x128 solid SDF + immutable BaseSolid (sdf + stone mineral)
+        ID3D11ShaderResourceView** objSrvs = stackalloc ID3D11ShaderResourceView*[6];
+        for (int i = 0; i < 6; i++)
         {
-            _simTime += StepDt;
-            _frameIndex++;
-            UpdateConstantBuffer(ctx, activeObj: 0, sandRamp: 0f);
-            StepFluid();
-            StepContours();
+            objSrvs[i] = i < _scene.Placed.Count
+                ? _scene.Placed[i].Model.SdfSrv.Handle
+                : _scene.DummySdfSrv.Handle;
+        }
+        ID3D11UnorderedAccessView** bakeUavs = stackalloc ID3D11UnorderedAccessView*[2]
+        {
+            _solidSdf.Uav.Handle, _baseSolid.Uav.Handle
+        };
+        _context.CSSetShader(_bakeSolidSdfCs, (ID3D11ClassInstance**)null, 0);
+        _context.CSSetShaderResources(0, 6, objSrvs);
+        _context.CSSetUnorderedAccessViews(0, 2, bakeUavs, (uint*)null);
+        _context.Dispatch(GX / 8, GY / 8, GZ / 8);
+        UnbindAllCompute();
+
+        if (fullInit)
+        {
+            // 3. Initialize wind field, grains, and contour filaments on initial boot
+            ID3D11ShaderResourceView** initSrvs = stackalloc ID3D11ShaderResourceView*[2]
+            {
+                _solidSdf.Srv.Handle, _sandVolA.Srv.Handle
+            };
+            ID3D11UnorderedAccessView** initUavs = stackalloc ID3D11UnorderedAccessView*[3]
+            {
+                _velA.Uav.Handle, null, _presA.Uav.Handle
+            };
+            _context.CSSetShader(_fluidInitCs, (ID3D11ClassInstance**)null, 0);
+            _context.CSSetShaderResources(0, 2, initSrvs);
+            _context.CSSetUnorderedAccessViews(0, 3, initUavs, (uint*)null);
+            _context.Dispatch(GX / 8, GY / 8, GZ / 8);
+            UnbindAllCompute();
+
+            ID3D11UnorderedAccessView* gUav = _grainUav.Handle;
+            _context.CSSetShader(_grainInitCs, (ID3D11ClassInstance**)null, 0);
+            _context.CSSetUnorderedAccessViews(0, 1, &gUav, (uint*)null);
+            _context.Dispatch((GrainCount + 255) / 256, 1, 1);
+
+            ID3D11UnorderedAccessView* cUav = _contourUav.Handle;
+            _context.CSSetShader(_contourInitCs, (ID3D11ClassInstance**)null, 0);
+            _context.CSSetUnorderedAccessViews(0, 1, &cUav, (uint*)null);
+            _context.Dispatch((ContourCount + 63) / 64, 1, 1);
+            UnbindAllCompute();
+
+            // 4. Pre-warm wind solver & contour streamlines for 24 steps
+            for (int w = 0; w < 24; w++)
+            {
+                _simTime += StepDt;
+                _frameIndex++;
+                UpdateConstantBuffer(ctx, activeObj: 0, sandRamp: 0f);
+                StepFluid();
+                StepContours();
+            }
+        }
+        else
+        {
+            // Seamless tableau transition: keep live fluid & contour ribbons flowing unbroken while clearing stray grains!
+            ID3D11UnorderedAccessView* gUav = _grainUav.Handle;
+            _context.CSSetShader(_grainInitCs, (ID3D11ClassInstance**)null, 0);
+            _context.CSSetUnorderedAccessViews(0, 1, &gUav, (uint*)null);
+            _context.Dispatch((GrainCount + 255) / 256, 1, 1);
+            UnbindAllCompute();
         }
     }
 
@@ -1038,21 +1349,22 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
     {
         ref Volume3D velCurr = ref (_velIsA ? ref _velA : ref _velB);
 
-        // 1. Airborne sand advection, saltation, atomic deposition & high-wind surface scouring
+        // 1. Airborne sand advection, saltation, RGB atomic deposition & high-wind surface scouring
         {
             ref Volume3D sandCurr = ref (_sandIsA ? ref _sandVolA : ref _sandVolB);
             ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[6]
             {
                 _solidSdf.Srv.Handle, sandCurr.Srv.Handle, velCurr.Srv.Handle, null, null, _sandSdfSmooth.Srv.Handle
             };
-            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[6]
+            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[8]
             {
-                _grainUav.Handle, _depositGrid.Uav.Handle, null, null, null, _erodeGrid.Uav.Handle
+                _grainUav.Handle, _depositGrid.Uav.Handle, null, null, null,
+                _erodeGrid.Uav.Handle, null, _depositGbGrid.Uav.Handle
             };
 
             _context.CSSetShader(_grainStepCs, (ID3D11ClassInstance**)null, 0);
             _context.CSSetShaderResources(0, 6, srvs);
-            _context.CSSetUnorderedAccessViews(0, 6, uavs, (uint*)null);
+            _context.CSSetUnorderedAccessViews(0, 8, uavs, (uint*)null);
             _context.Dispatch((GrainCount + 255) / 256, 1, 1);
             UnbindAllCompute();
         }
@@ -1060,10 +1372,12 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         // 2. Compute isotropic 8-neighbor repose slump & avalanche fluxes on current sand
         {
             ref Volume3D sandCurr = ref (_sandIsA ? ref _sandVolA : ref _sandVolB);
+            ref Volume3D slideCurr = ref (_sandIsA ? ref _slideVolA : ref _slideVolB);
             ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[2]
             {
                 _solidSdf.Srv.Handle, sandCurr.Srv.Handle
             };
+            ID3D11ShaderResourceView* slideSrv = slideCurr.Srv.Handle;
             ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[4]
             {
                 null, null, _fluxCard.Uav.Handle, _fluxDiag.Uav.Handle
@@ -1071,48 +1385,64 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
             _context.CSSetShader(_sandSlumpFluxCs, (ID3D11ClassInstance**)null, 0);
             _context.CSSetShaderResources(0, 2, srvs);
+            _context.CSSetShaderResources(15, 1, &slideSrv);
             _context.CSSetUnorderedAccessViews(0, 4, uavs, (uint*)null);
             _context.Dispatch(GX / 8, GY / 8, GZ / 8);
             UnbindAllCompute();
         }
 
-        // 3. Apply lateral avalanche fluxes strictly conserving mass
+        // 3. Apply lateral avalanche fluxes strictly conserving mass & exact RGB albedo
         {
             ref Volume3D sandIn = ref (_sandIsA ? ref _sandVolA : ref _sandVolB);
             ref Volume3D sandOut = ref (_sandIsA ? ref _sandVolB : ref _sandVolA);
+            ref Volume3D slideIn = ref (_sandIsA ? ref _slideVolA : ref _slideVolB);
+            ref Volume3D slideOut = ref (_sandIsA ? ref _slideVolB : ref _slideVolA);
 
             ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[8]
             {
                 _solidSdf.Srv.Handle, sandIn.Srv.Handle, null, null, null, null,
                 _fluxCard.Srv.Handle, _fluxDiag.Srv.Handle
             };
-            ID3D11UnorderedAccessView* uav = sandOut.Uav.Handle;
+            ID3D11ShaderResourceView* slideSrv = slideIn.Srv.Handle;
+            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[7]
+            {
+                sandOut.Uav.Handle, null, null, null, null, null, slideOut.Uav.Handle
+            };
 
             _context.CSSetShader(_sandApplyFluxCs, (ID3D11ClassInstance**)null, 0);
             _context.CSSetShaderResources(0, 8, srvs);
-            _context.CSSetUnorderedAccessViews(0, 1, &uav, (uint*)null);
+            _context.CSSetShaderResources(15, 1, &slideSrv);
+            _context.CSSetUnorderedAccessViews(0, 7, uavs, (uint*)null);
             _context.Dispatch(GX / 8, GY / 8, GZ / 8);
             UnbindAllCompute();
             _sandIsA = !_sandIsA;
         }
 
-        // 4. Column pack: integrate particle deposits & scoured ejections + drop overhang avalanches onto ledges
+        // 4. Column pack: integrate RGB deposits + newly sandified solid voxels + drop overhang avalanches
         {
             ref Volume3D sandIn = ref (_sandIsA ? ref _sandVolA : ref _sandVolB);
             ref Volume3D sandOut = ref (_sandIsA ? ref _sandVolB : ref _sandVolA);
+            ref Volume3D slideIn = ref (_sandIsA ? ref _slideVolA : ref _slideVolB);
+            ref Volume3D slideOut = ref (_sandIsA ? ref _slideVolB : ref _slideVolA);
 
             ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[3]
             {
                 _solidSdf.Srv.Handle, sandIn.Srv.Handle, velCurr.Srv.Handle
             };
-            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[6]
+            ID3D11ShaderResourceView** extraSrvs = stackalloc ID3D11ShaderResourceView*[2]
             {
-                sandOut.Uav.Handle, _depositGrid.Uav.Handle, null, null, null, _erodeGrid.Uav.Handle
+                _baseSolid.Srv.Handle, slideIn.Srv.Handle
+            };
+            ID3D11UnorderedAccessView** uavs = stackalloc ID3D11UnorderedAccessView*[8]
+            {
+                sandOut.Uav.Handle, _depositGrid.Uav.Handle, null, null, null,
+                _erodeGrid.Uav.Handle, slideOut.Uav.Handle, _depositGbGrid.Uav.Handle
             };
 
             _context.CSSetShader(_sandColumnPackCs, (ID3D11ClassInstance**)null, 0);
             _context.CSSetShaderResources(0, 3, srvs);
-            _context.CSSetUnorderedAccessViews(0, 6, uavs, (uint*)null);
+            _context.CSSetShaderResources(14, 2, extraSrvs);
+            _context.CSSetUnorderedAccessViews(0, 8, uavs, (uint*)null);
             _context.Dispatch(GX / 16, 1, GZ / 16);
             UnbindAllCompute();
             _sandIsA = !_sandIsA;
@@ -1146,11 +1476,140 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         }
     }
 
+    private void StepAirbornePlumeShadow()
+    {
+        ID3D11UnorderedAccessView* cntUav = _airCountGrid.Uav.Handle;
+        _context.CSSetShader(_airClearCs, (ID3D11ClassInstance**)null, 0);
+        _context.CSSetUnorderedAccessViews(0, 1, &cntUav, (uint*)null);
+        _context.Dispatch(AX / 8, AY / 8, AZ / 8);
+
+        ID3D11ShaderResourceView* gSrv = _grainSrv.Handle;
+        _context.CSSetShader(_grainSplatAirCs, (ID3D11ClassInstance**)null, 0);
+        _context.CSSetShaderResources(9, 1, &gSrv);
+        _context.Dispatch((GrainCount + 255) / 256, 1, 1);
+        UnbindAllCompute();
+
+        ID3D11ShaderResourceView** airSrvs = stackalloc ID3D11ShaderResourceView*[12]
+        {
+            _airCountGrid.Srv.Handle, null, null, null, null, _sandSdfSmooth.Srv.Handle,
+            null, null, null, null, null, _shadowSrv.Handle
+        };
+        ID3D11UnorderedAccessView* transUav = _airTransVol.Uav.Handle;
+        _context.CSSetShader(_airShadowCs, (ID3D11ClassInstance**)null, 0);
+        _context.CSSetShaderResources(0, 12, airSrvs);
+        _context.CSSetUnorderedAccessViews(0, 1, &transUav, (uint*)null);
+        _context.Dispatch(AX / 8, AY / 8, AZ / 8);
+        UnbindAllCompute();
+    }
+
     private void RenderScene3D(GpuContext ctx)
     {
-        SetViewport(ctx.Width, ctx.Height);
         UnbindAllPixelSrvs();
+        ID3D11ShaderResourceView** nullVs13 = stackalloc ID3D11ShaderResourceView*[13];
+        for (int i = 0; i < 13; i++) nullVs13[i] = null;
+        _context.VSSetShaderResources(0, 13, nullVs13);
 
+        // Upload dynamic kinetic witnesses once up front so both ShadowMap and Scene passes draw them identically
+        int hardwareIndexCount = 0;
+        int clothIndexCount = 0;
+        if (HasChime || HasBanner)
+        {
+            _dynVerts.Clear();
+            _dynIndices.Clear();
+
+            if (HasChime)
+                _chime.AppendMesh(_dynVerts, _dynIndices);
+            if (HasBanner)
+                _banner.AppendStaffMesh(_dynVerts, _dynIndices);
+            hardwareIndexCount = _dynIndices.Count;
+
+            if (HasBanner)
+                _banner.AppendClothMesh(_dynVerts, _dynIndices);
+            int totalDynIndices = _dynIndices.Count;
+
+            if (_dynVerts.Count > 0 && _dynVerts.Count <= MaxDynVerts && totalDynIndices <= MaxDynIndices)
+            {
+                var vSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_dynVerts);
+                var iSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_dynIndices);
+
+                MappedSubresource mv = default;
+                SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_dynVb.Handle, 0, Map.WriteDiscard, 0, &mv));
+                vSpan.CopyTo(new Span<GpuMeshVertex>(mv.PData, vSpan.Length));
+                _context.Unmap((ID3D11Resource*)_dynVb.Handle, 0);
+
+                MappedSubresource mi = default;
+                SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_dynIb.Handle, 0, Map.WriteDiscard, 0, &mi));
+                iSpan.CopyTo(new Span<uint>(mi.PData, iSpan.Length));
+                _context.Unmap((ID3D11Resource*)_dynIb.Handle, 0);
+
+                clothIndexCount = totalDynIndices - hardwareIndexCount;
+            }
+            else
+            {
+                hardwareIndexCount = 0;
+                clothIndexCount = 0;
+            }
+        }
+
+        float sandRamp = SmoothSandEntryRamp();
+        uint stride = (uint)sizeof(GpuMeshVertex);
+        uint offset = 0;
+
+        // 0. Render 1024x1024 Light-Space Shadow Map (sculptures, basalt polyhedra, bronze chime & cloth standard!)
+        {
+            SetViewport(ShadowMapSize, ShadowMapSize);
+            float* clearShadow = stackalloc float[4] { 1f, 0f, 0f, 0f };
+            _context.ClearRenderTargetView(_shadowRtv, clearShadow);
+            _context.ClearDepthStencilView(_shadowDsv, (uint)ClearFlag.Depth, 1.0f, 0);
+
+            ID3D11RenderTargetView* sRtv = _shadowRtv.Handle;
+            _context.OMSetRenderTargets(1, &sRtv, _shadowDsv);
+            _context.OMSetDepthStencilState(_depthWrite, 0);
+            _context.OMSetBlendState((ID3D11BlendState*)null, (float*)null, 0xffffffff);
+            _context.RSSetState(_rasterNoCull);
+
+            _context.IASetInputLayout(_meshLayout);
+            _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3D11PrimitiveTopologyTrianglelist);
+            _context.VSSetShader(_shadowVs, (ID3D11ClassInstance**)null, 0);
+            _context.PSSetShader(_shadowPs, (ID3D11ClassInstance**)null, 0);
+
+            for (int i = 0; HasStaticMeshes && i < _scene.Placed.Count; i++)
+            {
+                UpdateConstantBuffer(ctx, activeObj: (uint)i, sandRamp: sandRamp);
+                var inst = _scene.Placed[i];
+                ID3D11Buffer* vb = inst.Model.VertexBuffer.Handle;
+                _context.IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+                _context.IASetIndexBuffer(inst.Model.IndexBuffer, Format.FormatR32Uint, 0);
+                _context.DrawIndexed((uint)inst.Model.IndexCount, 0, 0);
+            }
+
+            if (hardwareIndexCount > 0 || clothIndexCount > 0)
+            {
+                ID3D11Buffer* dvb = _dynVb.Handle;
+                _context.IASetVertexBuffers(0, 1, &dvb, &stride, &offset);
+                _context.IASetIndexBuffer(_dynIb, Format.FormatR32Uint, 0);
+
+                if (hardwareIndexCount > 0)
+                {
+                    UpdateConstantBuffer(ctx, activeObj: 6u, sandRamp: sandRamp);
+                    _context.DrawIndexed((uint)hardwareIndexCount, 0, 0);
+                }
+                if (clothIndexCount > 0)
+                {
+                    uint clothObjId = _banner.Style == BannerStyle.Vexillum ? 7u : 8u;
+                    UpdateConstantBuffer(ctx, activeObj: clothObjId, sandRamp: sandRamp);
+                    _context.DrawIndexed((uint)clothIndexCount, (uint)hardwareIndexCount, 0);
+                }
+            }
+
+            // Unbind _shadowRtv before StepAirbornePlumeShadow & Scene passes read _shadowSrv!
+            _context.OMSetRenderTargets(0, (ID3D11RenderTargetView**)null, (ID3D11DepthStencilView*)null);
+        }
+
+        // 0b. Build 3-D Beer-Lambert plume transmittance (.x) + shadow-masked Tyndall dust scatter (.y) using fresh ShadowMap!
+        StepAirbornePlumeShadow();
+
+        SetViewport(ctx.Width, ctx.Height);
         float* black = stackalloc float[4] { 0f, 0f, 0f, 1f };
         float* farDist = stackalloc float[4] { 1e6f, 1e6f, 1e6f, 1e6f };
         _context.ClearRenderTargetView(_sceneRtv, black);
@@ -1160,7 +1619,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         ref Volume3D sandCurr = ref (_sandIsA ? ref _sandVolA : ref _sandVolB);
         ref Volume3D velCurr = ref (_velIsA ? ref _velA : ref _velB);
 
-        // 1. Hardware rasterize 3D sculptures & Platonic solids (writes Scene HDR + linear RayDist + Depth)
+        // 1. Hardware rasterize 3D sculptures, Platonic solids & kinetic witnesses (writes Scene HDR + linear RayDist + Depth)
         {
             ID3D11RenderTargetView** rtvs = stackalloc ID3D11RenderTargetView*[2]
             {
@@ -1171,22 +1630,19 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             _context.OMSetBlendState((ID3D11BlendState*)null, (float*)null, 0xffffffff);
             _context.RSSetState(_rasterNoCull);
 
-            ID3D11ShaderResourceView** psSrvs = stackalloc ID3D11ShaderResourceView*[6]
+            ID3D11ShaderResourceView** psSrvs = stackalloc ID3D11ShaderResourceView*[13]
             {
-                _solidSdf.Srv.Handle, sandCurr.Srv.Handle, velCurr.Srv.Handle, null, null, _sandSdfSmooth.Srv.Handle
+                _solidSdf.Srv.Handle, sandCurr.Srv.Handle, velCurr.Srv.Handle, null, null, _sandSdfSmooth.Srv.Handle,
+                null, null, null, null, null, _shadowSrv.Handle, _airTransVol.Srv.Handle
             };
-            _context.PSSetShaderResources(0, 6, psSrvs);
+            _context.PSSetShaderResources(0, 13, psSrvs);
 
             _context.IASetInputLayout(_meshLayout);
             _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3D11PrimitiveTopologyTrianglelist);
             _context.VSSetShader(_meshVs, (ID3D11ClassInstance**)null, 0);
             _context.PSSetShader(_meshPs, (ID3D11ClassInstance**)null, 0);
 
-            float sandRamp = SmoothSandEntryRamp();
-            uint stride = (uint)sizeof(GpuMeshVertex);
-            uint offset = 0;
-
-            for (int i = 0; i < _scene.Placed.Count; i++)
+            for (int i = 0; HasStaticMeshes && i < _scene.Placed.Count; i++)
             {
                 UpdateConstantBuffer(ctx, activeObj: (uint)i, sandRamp: sandRamp);
                 var inst = _scene.Placed[i];
@@ -1196,74 +1652,44 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
                 _context.DrawIndexed((uint)inst.Model.IndexCount, 0, 0);
             }
 
-            // 1b. Dynamic kinetic witnesses (Wind-Chime + Banner Staff in batch A, Cloth Banner in batch B)
-            if (HasChime || HasBanner)
+            if (hardwareIndexCount > 0 || clothIndexCount > 0)
             {
-                _dynVerts.Clear();
-                _dynIndices.Clear();
+                ID3D11Buffer* dvb = _dynVb.Handle;
+                _context.IASetVertexBuffers(0, 1, &dvb, &stride, &offset);
+                _context.IASetIndexBuffer(_dynIb, Format.FormatR32Uint, 0);
 
-                if (HasChime)
-                    _chime.AppendMesh(_dynVerts, _dynIndices);
-                if (HasBanner)
-                    _banner.AppendStaffMesh(_dynVerts, _dynIndices);
-
-                int hardwareIndexCount = _dynIndices.Count;
-
-                if (HasBanner)
-                    _banner.AppendClothMesh(_dynVerts, _dynIndices);
-
-                int totalDynIndices = _dynIndices.Count;
-
-                if (_dynVerts.Count > 0 && _dynVerts.Count <= MaxDynVerts && totalDynIndices <= MaxDynIndices)
+                if (hardwareIndexCount > 0)
                 {
-                    var vSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_dynVerts);
-                    var iSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_dynIndices);
-
-                    MappedSubresource mv = default;
-                    SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_dynVb.Handle, 0, Map.WriteDiscard, 0, &mv));
-                    vSpan.CopyTo(new Span<GpuMeshVertex>(mv.PData, vSpan.Length));
-                    _context.Unmap((ID3D11Resource*)_dynVb.Handle, 0);
-
-                    MappedSubresource mi = default;
-                    SilkMarshal.ThrowHResult(_context.Map((ID3D11Resource*)_dynIb.Handle, 0, Map.WriteDiscard, 0, &mi));
-                    iSpan.CopyTo(new Span<uint>(mi.PData, iSpan.Length));
-                    _context.Unmap((ID3D11Resource*)_dynIb.Handle, 0);
-
-                    ID3D11Buffer* dvb = _dynVb.Handle;
-                    _context.IASetVertexBuffers(0, 1, &dvb, &stride, &offset);
-                    _context.IASetIndexBuffer(_dynIb, Format.FormatR32Uint, 0);
-
-                    if (hardwareIndexCount > 0)
-                    {
-                        UpdateConstantBuffer(ctx, activeObj: 6u, sandRamp: sandRamp);
-                        _context.DrawIndexed((uint)hardwareIndexCount, 0, 0);
-                    }
-
-                    int clothIndexCount = totalDynIndices - hardwareIndexCount;
-                    if (clothIndexCount > 0)
-                    {
-                        uint clothObjId = _banner.Style == BannerStyle.Vexillum ? 7u : 8u;
-                        UpdateConstantBuffer(ctx, activeObj: clothObjId, sandRamp: sandRamp);
-                        _context.DrawIndexed((uint)clothIndexCount, (uint)hardwareIndexCount, 0);
-                    }
+                    UpdateConstantBuffer(ctx, activeObj: 6u, sandRamp: sandRamp);
+                    _context.DrawIndexed((uint)hardwareIndexCount, 0, 0);
+                }
+                if (clothIndexCount > 0)
+                {
+                    uint clothObjId = _banner.Style == BannerStyle.Vexillum ? 7u : 8u;
+                    UpdateConstantBuffer(ctx, activeObj: clothObjId, sandRamp: sandRamp);
+                    _context.DrawIndexed((uint)clothIndexCount, (uint)hardwareIndexCount, 0);
                 }
             }
         }
 
         // 2. Raymarch 3D volumetric sand drifts (depth-composited against MeshDistTex & writing SV_Depth!)
         {
+            ref Volume3D slideCurr = ref (_sandIsA ? ref _slideVolA : ref _slideVolB);
             ID3D11RenderTargetView* sceneRtv = _sceneRtv.Handle;
             _context.OMSetRenderTargets(1, &sceneRtv, _depthDsv);
             _context.OMSetDepthStencilState(_depthWrite, 0);
             _context.OMSetBlendState((ID3D11BlendState*)null, (float*)null, 0xffffffff);
             _context.RSSetState(_rasterNoCull);
 
-            ID3D11ShaderResourceView** psSrvs = stackalloc ID3D11ShaderResourceView*[9]
+            ID3D11ShaderResourceView** psSrvs = stackalloc ID3D11ShaderResourceView*[13]
             {
                 _solidSdf.Srv.Handle, sandCurr.Srv.Handle, velCurr.Srv.Handle,
-                null, null, _sandSdfSmooth.Srv.Handle, null, null, _meshDistSrv.Handle
+                null, null, _sandSdfSmooth.Srv.Handle, null, null, _meshDistSrv.Handle,
+                null, null, _shadowSrv.Handle, _airTransVol.Srv.Handle
             };
-            _context.PSSetShaderResources(0, 9, psSrvs);
+            ID3D11ShaderResourceView* slideSrv = slideCurr.Srv.Handle;
+            _context.PSSetShaderResources(0, 13, psSrvs);
+            _context.PSSetShaderResources(15, 1, &slideSrv);
 
             _context.IASetInputLayout((ID3D11InputLayout*)null);
             _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3D11PrimitiveTopologyTrianglelist);
@@ -1297,22 +1723,18 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
                 _context.Draw(ContourCount * (ContourLen - 1) * 6, 0);
             }
 
-            // 3c. Airborne sand grains (shadowed against SolidSdf(t0) + SandSdfRead(t5), GrainsSRV(t9))
-            ID3D11ShaderResourceView** vsSrvs = stackalloc ID3D11ShaderResourceView*[10]
+            // 3c. Airborne sand grains (shadowed by ShadowMap(t11) + SandSdfRead(t5) + AirTransVol(t12)!)
+            ID3D11ShaderResourceView** vsSrvs = stackalloc ID3D11ShaderResourceView*[13]
             {
                 _solidSdf.Srv.Handle, null, null, null, null, _sandSdfSmooth.Srv.Handle,
-                null, null, null, _grainSrv.Handle
+                null, null, null, _grainSrv.Handle, null, _shadowSrv.Handle, _airTransVol.Srv.Handle
             };
-            _context.VSSetShaderResources(0, 10, vsSrvs);
+            _context.VSSetShaderResources(0, 13, vsSrvs);
             _context.VSSetShader(_grainVs, (ID3D11ClassInstance**)null, 0);
-            _context.PSSetShader(_grainPs, (ID3D11ClassLinkage**)null == null ? (ID3D11ClassInstance**)null : null, 0);
+            _context.PSSetShader(_grainPs, (ID3D11ClassInstance**)null, 0);
             _context.Draw(GrainCount * 6, 0);
 
-            ID3D11ShaderResourceView** nullVs = stackalloc ID3D11ShaderResourceView*[11]
-            {
-                null, null, null, null, null, null, null, null, null, null, null
-            };
-            _context.VSSetShaderResources(0, 11, nullVs);
+            _context.VSSetShaderResources(0, 13, nullVs13);
         }
 
         UnbindAllPixelSrvs();
@@ -1326,15 +1748,21 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3D11PrimitiveTopologyTrianglelist);
         _context.VSSetShader(_fullscreenVs, (ID3D11ClassInstance**)null, 0);
 
-        // Bright pass + separable bloom at half res
         SetViewport(_bloomW, _bloomH);
+
+        // 1. Half-res volumetric Tyndall dust/snow shafts + 2-pass Gaussian smoothing for silky crepuscular beams
+        DrawFullscreenPass3(_tyndallRtv, _tyndallPs, _airTransVol.Srv.Handle, _sandSdfSmooth.Srv.Handle, _meshDistSrv.Handle);
+        DrawFullscreenPass(_bloomRtvB, _blurHPs, _tyndallSrv.Handle, null);
+        DrawFullscreenPass(_tyndallRtv, _blurVPs, _bloomSrvB.Handle, null);
+
+        // 2. Bright pass + separable bloom at half res
         DrawFullscreenPass(_bloomRtvA, _brightPs, _sceneSrv.Handle, null);
         DrawFullscreenPass(_bloomRtvB, _blurHPs, _bloomSrvA.Handle, null);
         DrawFullscreenPass(_bloomRtvA, _blurVPs, _bloomSrvB.Handle, null);
 
-        // Filmic tonemap to swapchain backbuffer
+        // 3. Filmic tonemap to swapchain backbuffer (compositing Scene HDR + Bloom + Tyndall shafts)
         SetViewport(ctx.Width, ctx.Height);
-        DrawFullscreenPass(ctx.BackbufferRtv, _tonemapPs, _sceneSrv.Handle, _bloomSrvA.Handle);
+        DrawFullscreenPass3(ctx.BackbufferRtv, _tonemapPs, _sceneSrv.Handle, _bloomSrvA.Handle, _tyndallSrv.Handle);
     }
 
     private void DrawFullscreenPass(
@@ -1343,13 +1771,37 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         ID3D11ShaderResourceView* srv0,
         ID3D11ShaderResourceView* srv1)
     {
+        DrawFullscreenPass3(rtv, ps, srv0, srv1, null);
+    }
+
+    private void DrawFullscreenPass3(
+        ComPtr<ID3D11RenderTargetView> rtv,
+        ComPtr<ID3D11PixelShader> ps,
+        ID3D11ShaderResourceView* srv0,
+        ID3D11ShaderResourceView* srv1,
+        ID3D11ShaderResourceView* srv2)
+    {
         ID3D11RenderTargetView* pRtv = rtv.Handle;
         _context.OMSetRenderTargets(1, &pRtv, (ID3D11DepthStencilView*)null);
-        ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[2] { srv0, srv1 };
-        _context.PSSetShaderResources(0, 2, srvs);
+        ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[3] { srv0, srv1, srv2 };
+        _context.PSSetShaderResources(0, 3, srvs);
         _context.PSSetShader(ps, (ID3D11ClassInstance**)null, 0);
         _context.Draw(3, 0);
         UnbindAllPixelSrvs();
+    }
+
+    private float ComputeLightArc()
+    {
+        return _phase switch
+        {
+            TableauPhase.FadeIn => 0f,
+            TableauPhase.Living => _cycleMode == 2
+                ? (0.48f - 0.48f * MathF.Cos((float)(_sceneAge * 2.0 * Math.PI / 96.0)))
+                : (0.68f * Math.Clamp(_phaseTimer / (_cycleMode == 1 ? 18.0f : 58.0f), 0f, 1f)),
+            TableauPhase.Dissolving => 0.68f + 0.24f * Math.Clamp((0.98f - _dissolveY) / 1.06f, 0f, 1f),
+            TableauPhase.Sweeping => 0.92f + 0.08f * Math.Clamp(_phaseTimer / 9.6f, 0f, 1f),
+            _ => 1.0f,
+        };
     }
 
     private void UpdateConstantBuffer(GpuContext ctx, uint activeObj, float sandRamp)
@@ -1363,13 +1815,32 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         BuildCameraMatrices(camPos, target, Vector3.UnitY, 36f * MathF.PI / 180f, aspect, 0.15f, 20.0f,
             out Matrix4x4 viewProj, out Matrix4x4 invViewProj);
 
-        // Dramatic architectural studio key light (high upwind-front-left)
-        Vector3 keyLight = Vector3.Normalize(new Vector3(-0.48f, 0.82f, -0.32f));
+        // "The Long Afternoon": key light slowly wheels in azimuth and sinks lower (44 deg -> 25.5 deg)
+        // as each tableau ages toward dissolution, warming subtly from cool silver-ivory to oblique amber-gold!
+        float lightArc = ComputeLightArc();
+        float elev = (44.0f - 18.5f * lightArc) * (MathF.PI / 180f);
+        float azim = -2.54f + 0.44f * lightArc;
+        Vector3 keyLight = Vector3.Normalize(new Vector3(
+            MathF.Cos(elev) * MathF.Cos(azim),
+            MathF.Sin(elev),
+            MathF.Cos(elev) * MathF.Sin(azim)));
+
+        Vector3 coolMorningKey = new(1.01f, 1.00f, 1.03f);
+        Vector3 midGalleryKey  = new(1.05f, 0.99f, 0.92f);
+        Vector3 lateAmberKey   = new(1.15f, 0.89f, 0.69f);
+        Vector3 keyColor = lightArc < 0.55f
+            ? Vector3.Lerp(coolMorningKey, midGalleryKey, lightArc / 0.55f)
+            : Vector3.Lerp(midGalleryKey, lateAmberKey, (lightArc - 0.55f) / 0.45f);
+
+        Vector3 lightTarget = new(0.0f, 0.48f, 0.0f);
+        Vector3 lightEye = lightTarget + keyLight * 3.0f;
+        Matrix4x4 lightViewProj = BuildOrthoMatrix(lightEye, lightTarget, Vector3.UnitY, 3.65f, 2.75f, 0.8f, 5.2f);
 
         var p = new SimParams
         {
             ViewProj = viewProj,
             InvViewProj = invViewProj,
+            LightViewProj = lightViewProj,
             Resolution = new Vector2(ctx.Width, ctx.Height),
             Time = (float)_simTime,
             Dt = StepDt,
@@ -1385,8 +1856,8 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             Reading = (uint)_reading,
             SandRate = _sandRate * sandRamp * _curWeather.ExternalSandMult,
             ContourAmount = _contourAmt,
-            ReposeStaticTan = MathF.Tan(36.5f * MathF.PI / 180f),
-            ReposeDynamicTan = MathF.Tan(31.0f * MathF.PI / 180f),
+            ReposeStaticTan = MathF.Tan((_isSnow ? 47.0f : 36.5f) * MathF.PI / 180f),
+            ReposeDynamicTan = MathF.Tan((_isSnow ? 35.0f : 31.0f) * MathF.PI / 180f),
             VorticityConf = _curWeather.VorticityScale,
             BloomStrength = 0.18f,
             BloomThreshold = 1.05f,
@@ -1404,6 +1875,13 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
                 _windSpeed,
                 _prevailingRippleDir.X,
                 _prevailingRippleDir.Y),
+            RenderExtra = new Vector4(
+                _motionBlur ? 1f : 0f,
+                _isSnow ? 1f : 0f,
+                _curWeather.StormMineral,
+                _curWeather.WindwardExposure),
+            TransitionParams = new Vector4(_dissolveY, _prevDissolveY, _sceneFade, _sweepStrength),
+            KeyColorAndArc = new Vector4(keyColor, lightArc),
         };
 
         PlacedObjectGpu* dst = &p.Obj0;
@@ -1479,6 +1957,30 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
             invViewProj = Matrix4x4.Identity;
     }
 
+    private static Matrix4x4 BuildOrthoMatrix(
+        Vector3 eye, Vector3 target, Vector3 up,
+        float width, float height, float zn, float zf)
+    {
+        Vector3 zAxis = Vector3.Normalize(target - eye);
+        Vector3 xAxis = Vector3.Normalize(Vector3.Cross(up, zAxis));
+        Vector3 yAxis = Vector3.Cross(zAxis, xAxis);
+
+        var view = new Matrix4x4(
+            xAxis.X, yAxis.X, zAxis.X, 0f,
+            xAxis.Y, yAxis.Y, zAxis.Y, 0f,
+            xAxis.Z, yAxis.Z, zAxis.Z, 0f,
+            -Vector3.Dot(xAxis, eye), -Vector3.Dot(yAxis, eye), -Vector3.Dot(zAxis, eye), 1f);
+
+        float invZ = 1f / (zf - zn);
+        var proj = new Matrix4x4(
+            2f / width, 0f,          0f,          0f,
+            0f,         2f / height, 0f,          0f,
+            0f,         0f,          invZ,        0f,
+            0f,         0f,          -zn * invZ,  1f);
+
+        return view * proj;
+    }
+
     private void SetViewport(int w, int h)
     {
         var vp = new Viewport(0, 0, w, h, 0f, 1f);
@@ -1487,16 +1989,18 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
     private void UnbindAllCompute()
     {
-        ID3D11UnorderedAccessView** nullUavs = stackalloc ID3D11UnorderedAccessView*[6] { null, null, null, null, null, null };
-        ID3D11ShaderResourceView** nullSrvs = stackalloc ID3D11ShaderResourceView*[8] { null, null, null, null, null, null, null, null };
-        _context.CSSetUnorderedAccessViews(0, 6, nullUavs, (uint*)null);
-        _context.CSSetShaderResources(0, 8, nullSrvs);
+        ID3D11UnorderedAccessView** nullUavs = stackalloc ID3D11UnorderedAccessView*[8] { null, null, null, null, null, null, null, null };
+        ID3D11ShaderResourceView** nullSrvs = stackalloc ID3D11ShaderResourceView*[16];
+        for (int i = 0; i < 16; i++) nullSrvs[i] = null;
+        _context.CSSetUnorderedAccessViews(0, 8, nullUavs, (uint*)null);
+        _context.CSSetShaderResources(0, 16, nullSrvs);
     }
 
     private void UnbindAllPixelSrvs()
     {
-        ID3D11ShaderResourceView** nullSrvs = stackalloc ID3D11ShaderResourceView*[9] { null, null, null, null, null, null, null, null, null };
-        _context.PSSetShaderResources(0, 9, nullSrvs);
+        ID3D11ShaderResourceView** nullSrvs = stackalloc ID3D11ShaderResourceView*[16];
+        for (int i = 0; i < 16; i++) nullSrvs[i] = null;
+        _context.PSSetShaderResources(0, 16, nullSrvs);
     }
 
     private void DisposeSizedResources()
@@ -1519,6 +2023,10 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _bloomSrvB.Dispose(); _bloomSrvB = default;
         _bloomRtvB.Dispose(); _bloomRtvB = default;
         _bloomTexB.Dispose(); _bloomTexB = default;
+
+        _tyndallSrv.Dispose(); _tyndallSrv = default;
+        _tyndallRtv.Dispose(); _tyndallRtv = default;
+        _tyndallTex.Dispose(); _tyndallTex = default;
     }
 
     public void Dispose()
@@ -1526,14 +2034,19 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _audio.Dispose();
         DisposeSizedResources();
 
-        _solidSdf.Dispose();
+        _solidSdf.Dispose(); _baseSolid.Dispose();
         _velA.Dispose(); _velB.Dispose();
         _div.Dispose();
         _presA.Dispose(); _presB.Dispose();
         _sandVolA.Dispose(); _sandVolB.Dispose();
-        _depositGrid.Dispose(); _erodeGrid.Dispose();
+        _slideVolA.Dispose(); _slideVolB.Dispose();
+        _depositGrid.Dispose(); _depositGbGrid.Dispose(); _erodeGrid.Dispose();
         _fluxCard.Dispose(); _fluxDiag.Dispose();
         _sandSdfRaw.Dispose(); _sandSdfSmooth.Dispose();
+        _airCountGrid.Dispose(); _airTransVol.Dispose();
+
+        _shadowSrv.Dispose(); _shadowRtv.Dispose(); _shadowTex.Dispose();
+        _shadowDsv.Dispose(); _shadowDepthTex.Dispose();
 
         _grainSrv.Dispose(); _grainUav.Dispose(); _grainBuf.Dispose();
         _contourSrv.Dispose(); _contourUav.Dispose(); _contourBuf.Dispose();
@@ -1553,6 +2066,7 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _meshLayout.Dispose();
 
         _bakeSolidSdfCs.Dispose();
+        _dissolveStepCs.Dispose();
         _fluidInitCs.Dispose();
         _fluidAdvectVortCs.Dispose();
         _fluidDivCs.Dispose();
@@ -1569,13 +2083,17 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
         _sandBuildSdfCs.Dispose();
         _sandSmoothSdfCs.Dispose();
         _sampleWindProbesCs.Dispose();
+        _airClearCs.Dispose();
+        _grainSplatAirCs.Dispose();
+        _airShadowCs.Dispose();
 
         _meshVs.Dispose(); _meshPs.Dispose();
+        _shadowVs.Dispose(); _shadowPs.Dispose();
         _fullscreenVs.Dispose(); _sandRayPs.Dispose();
         _grainVs.Dispose(); _grainPs.Dispose();
         _contourVs.Dispose(); _contourPs.Dispose();
         _boxVs.Dispose(); _boxPs.Dispose();
-        _brightPs.Dispose(); _blurHPs.Dispose(); _blurVPs.Dispose(); _tonemapPs.Dispose();
+        _brightPs.Dispose(); _blurHPs.Dispose(); _blurVPs.Dispose(); _tyndallPs.Dispose(); _tonemapPs.Dispose();
 
         _scene.Dispose();
     }

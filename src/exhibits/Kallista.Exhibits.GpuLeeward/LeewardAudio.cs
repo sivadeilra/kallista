@@ -50,20 +50,32 @@ internal sealed class LeewardSynth : ISampleProvider
 
     private readonly ModalVoice[] _voices = new ModalVoice[14];
 
+    // Sympathetic aeolian tube drone pitches (D4, A4, B4, E5 — sub-octave & fifths of the hung bronze tubes)
+    private static readonly double[] AeolianFreqs = { 293.665, 440.000, 493.883, 659.255 };
+    private static readonly double[] AeolianLfoRates = { 0.113, 0.171, 0.237, 0.293 };
+    private readonly double[] _aeolianPhases = new double[4];
+    private readonly double[] _aeolianLfoPhases = { 0.0, 1.7, 3.1, 4.8 };
+
     // Atmospheric control targets (written by sim thread)
     private volatile float _windTarget;
     private volatile float _turbTarget;
     private volatile float _sandTarget;
+    private volatile float _slipTarget;
+    private volatile bool _chimePresent = true;
     private volatile bool _enabled = true;
 
     private double _windSmooth;
     private double _turbSmooth;
     private double _sandSmooth;
+    private double _slipSmooth;
+    private double _aeolianGateSmooth = 1.0;
     private double _masterSmooth;
 
-    // State-variable bandpass filters for subtle wind breath (2 resonators) + silica whisper (1 resonator)
+    // State-variable bandpass filters for subtle wind breath (2 resonators), avalanche slip (1), + silica whisper (1)
     private double _lpAir1, _bpAir1;
     private double _lpAir2, _bpAir2;
+    private double _lpSlip, _bpSlip;
+    private double _slipFlutterPhase;
     private double _lpSand, _bpSand;
     private double _grainTickEnv;
     private uint _rngState = 0x9E3779B9u;
@@ -80,11 +92,13 @@ internal sealed class LeewardSynth : ISampleProvider
 
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, 2);
 
-    public void SetAtmosphere(float windSpeed, float turbulence, float sandActivity, bool enabled)
+    public void SetAtmosphere(float windSpeed, float turbulence, float sandActivity, float slipActivity, bool chimePresent, bool enabled)
     {
         _windTarget = windSpeed;
         _turbTarget = turbulence;
         _sandTarget = sandActivity;
+        _slipTarget = slipActivity;
+        _chimePresent = chimePresent;
         _enabled = enabled;
     }
 
@@ -168,14 +182,18 @@ internal sealed class LeewardSynth : ISampleProvider
         double wT = _windTarget;
         double tbT = _turbTarget;
         double sT = _sandTarget;
+        double slT = _slipTarget;
+        double cgT = _chimePresent ? 1.0 : 0.0;
         double mT = _enabled ? MasterLevel : 0.0;
 
         for (int f = 0; f < frames; f++)
         {
-            _windSmooth   += (wT - _windSmooth)   * 0.00012;
-            _turbSmooth   += (tbT - _turbSmooth)  * 0.00012;
-            _sandSmooth   += (sT - _sandSmooth)   * 0.00015;
-            _masterSmooth += (mT - _masterSmooth) * 0.00020;
+            _windSmooth        += (wT  - _windSmooth)        * 0.00012;
+            _turbSmooth        += (tbT - _turbSmooth)        * 0.00012;
+            _sandSmooth        += (sT  - _sandSmooth)        * 0.00015;
+            _slipSmooth        += (slT - _slipSmooth)        * 0.00010;
+            _aeolianGateSmooth += (cgT - _aeolianGateSmooth) * 0.00015;
+            _masterSmooth      += (mT  - _masterSmooth)      * 0.00020;
 
             // 1. Sum active modal chime voices
             double chimeL = 0.0, chimeR = 0.0;
@@ -209,7 +227,29 @@ internal sealed class LeewardSynth : ISampleProvider
                 chimeR += sig * v.PanR;
             }
 
-            // 2. Subtle FDN gallery reverb around chime strikes
+            // 1b. Sympathetic aeolian resonance in the hung bronze tubes when sustained wind flows past them
+            double aeolianDrive = Math.Clamp((_windSmooth - 0.85) / 2.6, 0.0, 1.25) * _aeolianGateSmooth;
+            double aeoL = 0.0, aeoR = 0.0;
+            if (aeolianDrive > 1e-4)
+            {
+                double aeoEnv = 0.0105 * Math.Pow(aeolianDrive, 1.35);
+                for (int a = 0; a < 4; a++)
+                {
+                    _aeolianPhases[a] += 6.283185307 * AeolianFreqs[a] / SampleRate;
+                    if (_aeolianPhases[a] > 6.283185307) _aeolianPhases[a] -= 6.283185307;
+
+                    _aeolianLfoPhases[a] += 6.283185307 * AeolianLfoRates[a] / SampleRate;
+                    if (_aeolianLfoPhases[a] > 6.283185307) _aeolianLfoPhases[a] -= 6.283185307;
+
+                    double wander = 0.45 + 0.55 * Math.Sin(_aeolianLfoPhases[a]);
+                    double voiceWeight = (a == 0 ? 0.40 : (a == 1 ? 0.30 : (a == 2 ? 0.17 : 0.13)));
+                    double sAeo = Math.Sin(_aeolianPhases[a]) * wander * voiceWeight * aeoEnv;
+                    if ((a & 1) == 0) { aeoL += sAeo * 1.12; aeoR += sAeo * 0.88; }
+                    else              { aeoL += sAeo * 0.88; aeoR += sAeo * 1.12; }
+                }
+            }
+
+            // 2. Subtle FDN gallery reverb around chime strikes & sympathetic tube resonance
             float d0 = _del0[_di0];
             float d1 = _del1[_di1];
             float d2 = _del2[_di2];
@@ -222,8 +262,8 @@ internal sealed class LeewardSynth : ISampleProvider
 
             // Householder-style feedback matrix (gain 0.72 -> ~1.6s airy tail)
             float sumD = 0.36f * (_dlp0 + _dlp1 + _dlp2 + _dlp3);
-            float inL = (float)chimeL;
-            float inR = (float)chimeR;
+            float inL = (float)(chimeL + aeoL * 0.45);
+            float inR = (float)(chimeR + aeoR * 0.45);
             _del0[_di0] = inL + (sumD - _dlp0 * 0.72f);
             _del1[_di1] = inR + (sumD - _dlp1 * 0.72f);
             _del2[_di2] = inL * 0.7f + (sumD - _dlp2 * 0.72f);
@@ -267,8 +307,18 @@ internal sealed class LeewardSynth : ISampleProvider
             double hpS = (wn * (0.0035 * sandNorm) + wn * _grainTickEnv) - _lpSand - 0.35 * _bpSand;
             _bpSand += fSand * hpS;
 
-            double outL = (chimeL + revL + breath * 0.95 + _bpSand * 0.90) * _masterSmooth;
-            double outR = (chimeR + revR + breath * 1.05 + _bpSand * 1.10) * _masterSmooth;
+            // Hushed granular avalanche & stone-dissolution slip (~1.25 kHz dry sliding cascade)
+            double slipNorm = Math.Clamp(_slipSmooth, 0.0, 1.5);
+            _slipFlutterPhase += 6.283185307 * 3.4 / SampleRate;
+            if (_slipFlutterPhase > 6.283185307) _slipFlutterPhase -= 6.283185307;
+            double slipMod = 0.78 + 0.22 * Math.Sin(_slipFlutterPhase);
+            double fSlip = 2.0 * Math.Sin(Math.PI * (1180.0 + 240.0 * slipNorm) / SampleRate);
+            _lpSlip += fSlip * _bpSlip;
+            double hpSl = (wn * 0.013 * slipNorm * slipMod) - _lpSlip - 0.42 * _bpSlip;
+            _bpSlip += fSlip * hpSl;
+
+            double outL = (chimeL + aeoL + revL + breath * 0.95 + _bpSand * 0.90 + _bpSlip * 0.94) * _masterSmooth;
+            double outR = (chimeR + aeoR + revR + breath * 1.05 + _bpSand * 1.10 + _bpSlip * 1.06) * _masterSmooth;
 
             buffer[offset + 2 * f]     = (float)Math.Tanh(outL);
             buffer[offset + 2 * f + 1] = (float)Math.Tanh(outR);

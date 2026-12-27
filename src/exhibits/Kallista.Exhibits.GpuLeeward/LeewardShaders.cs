@@ -26,6 +26,7 @@ cbuffer SimParams : register(b0)
 {
     float4x4 ViewProj;
     float4x4 InvViewProj;
+    float4x4 LightViewProj;
 
     float2 Resolution;
     float Time;
@@ -64,7 +65,10 @@ cbuffer SimParams : register(b0)
     float4 GustJet1;      // (centerY, centerZ, radius, boost)
     float4 SandPlume0;    // (centerY, centerZ, invRadiusY, invRadiusZ)
     float4 SandPlume1;    // (centerY, centerZ, invRadiusY, invRadiusZ)
-    float4 WeatherExtra;  // .x = ScourIntensity, .y = BaseWindRef, .zw = prevailing ripple XZ
+    float4 WeatherExtra;     // .x = ScourIntensity, .y = BaseWindRef, .zw = prevailing ripple XZ
+    float4 RenderExtra;      // .x = MotionBlur, .y = IsSnow, .z = StormMineral, .w = WindwardExposure
+    float4 TransitionParams; // .x = DissolveY, .y = PrevDissolveY, .z = SceneFade, .w = SweepStrength
+    float4 KeyColorAndArc;   // .xyz = live KeyLightColor, .w = LightArc [0,1]
 
     PlacedObj Objects[6];
 };
@@ -135,7 +139,82 @@ bool InGrid(int3 c)
     return all(c >= 0) && c.x < GX && c.y < GY && c.z < GZ;
 }
 
-// -------------------- 1. Bake Scene Solid SDF (once per composition) --------------------
+// Organic 3-D undulating weathering front used for top-down sand-ification & bottom-up emergence
+float DissolveCutHeight(float3 wp, float planeY)
+{
+    float w = (Noise3(wp * 8.5 + Seed) - 0.5) * 0.048
+            + (Noise3(wp * 24.0 - Seed * 1.7) - 0.5) * 0.016;
+    return planeY + w;
+}
+
+void GetPaletteColors(uint pal, out float3 marbleCol, out float3 basaltCol, out float3 travCol, out float3 sandBright, out float3 sandShadow)
+{
+    if (pal == 1) // Ochre & Slate
+    {
+        marbleCol  = float3(0.46, 0.48, 0.52);
+        basaltCol  = float3(0.10, 0.11, 0.14);
+        travCol    = float3(0.38, 0.39, 0.42);
+        sandBright = float3(0.78, 0.48, 0.24);
+        sandShadow = float3(0.24, 0.13, 0.06);
+    }
+    else if (pal == 2) // Volcanic Basalt (black volcanic sand against pale Carrara marble!)
+    {
+        marbleCol  = float3(0.74, 0.74, 0.73);
+        basaltCol  = float3(0.44, 0.46, 0.50);
+        travCol    = float3(0.60, 0.59, 0.57);
+        sandBright = float3(0.15, 0.145, 0.14);
+        sandShadow = float3(0.03, 0.03, 0.035);
+    }
+    else if (pal == 3) // Bone & Ash
+    {
+        marbleCol  = float3(0.38, 0.38, 0.37);
+        basaltCol  = float3(0.10, 0.10, 0.11);
+        travCol    = float3(0.30, 0.30, 0.29);
+        sandBright = float3(0.74, 0.70, 0.63);
+        sandShadow = float3(0.20, 0.19, 0.17);
+    }
+    else // 0: Silica & Marble (cool museum marble + dark basalt solids + warm golden desert quartz)
+    {
+        marbleCol  = float3(0.52, 0.54, 0.58);
+        basaltCol  = float3(0.12, 0.13, 0.16);
+        travCol    = float3(0.44, 0.45, 0.48);
+        sandBright = float3(0.80, 0.61, 0.36);
+        sandShadow = float3(0.26, 0.17, 0.09);
+    }
+
+    if (RenderExtra.y > 0.5)
+    {
+        sandBright = float3(0.88, 0.92, 0.98);
+        sandShadow = float3(0.25, 0.33, 0.45);
+    }
+}
+
+float3 SolidAlbedoFromMatKind(float matKind, float3 marbleCol, float3 basaltCol, float3 travCol)
+{
+    return (matKind < 0.5) ? marbleCol : ((matKind < 1.5) ? basaltCol : travCol);
+}
+
+// Compute exact base RGB albedo for incoming windblown sand/snow given storm mineral provenance [0,1]
+float3 WindblownMediumAlbedo(uint pal, float mineral, bool isSnow)
+{
+    float3 marbleCol, basaltCol, travCol, sandBase, sandShadow;
+    GetPaletteColors(pal, marbleCol, basaltCol, travCol, sandBase, sandShadow);
+    if (isSnow)
+        return lerp(sandBase, float3(0.74, 0.84, 0.96), saturate(mineral * 0.28));
+
+    float3 paleMult = float3(1.12, 1.12, 1.18);
+    float3 goldMult = float3(1.00, 1.00, 1.00);
+    float3 ironMult = float3(1.04, 0.72, 0.52);
+    float3 darkMult = float3(0.48, 0.45, 0.45);
+
+    float3 m;
+    if (mineral < 0.40) m = lerp(paleMult, goldMult, saturate(mineral / 0.40));
+    else if (mineral < 0.78) m = lerp(goldMult, ironMult, saturate((mineral - 0.40) / 0.38));
+    else m = lerp(ironMult, darkMult, saturate((mineral - 0.78) / 0.22));
+    return sandBase * m;
+}
+
+// -------------------- 1. Bake Scene Solid SDF & Top-Down Dissolution --------------------
 
 Texture3D<float> ObjSdf0 : register(t0);
 Texture3D<float> ObjSdf1 : register(t1);
@@ -144,6 +223,7 @@ Texture3D<float> ObjSdf3 : register(t3);
 Texture3D<float> ObjSdf4 : register(t4);
 Texture3D<float> ObjSdf5 : register(t5);
 RWTexture3D<float> SolidSdfOut : register(u0);
+RWTexture3D<float2> BaseSolidOut : register(u1); // .x = immutable base SDF, .y = stone mineral provenance
 
 float SampleObjectSdf(uint idx, float3 worldPos)
 {
@@ -176,21 +256,50 @@ void BakeSolidSdfCS(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= (uint)GX || id.y >= (uint)GY || id.z >= (uint)GZ) return;
     float3 wp = WorldFromCell(int3(id));
-    float d = 10.0;
+    float bestD = 10.0;
+    float bestMatKind = 0.0;
     [loop] for (uint i = 0; i < PlacedCount; i++)
     {
-        d = min(d, SampleObjectSdf(i, wp));
+        float di = SampleObjectSdf(i, wp);
+        if (di < bestD)
+        {
+            bestD = di;
+            bestMatKind = Objects[i].SdfInvSpanAndMat.w;
+        }
     }
-    SolidSdfOut[id] = d;
+    SolidSdfOut[id] = bestD;
+    BaseSolidOut[id] = float2(bestD, bestMatKind);
+}
+
+Texture3D<float2> BaseSolidIn : register(t14);
+Texture3D<float> SlideVolRead : register(t15);
+
+// Shrinks live SolidSdf below the descending DissolveY front (SandColumnPackCS converts the crossed solid voxels into exact solid-colored sand!)
+[numthreads(8, 8, 8)]
+void DissolveStepCS(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)GX || id.y >= (uint)GY || id.z >= (uint)GZ) return;
+    int3 c = int3(id);
+    float3 wp = WorldFromCell(c);
+
+    float baseD = BaseSolidIn[c].x;
+    float dissolveY = TransitionParams.x;
+    float cutCurr = DissolveCutHeight(wp, dissolveY);
+
+    if (dissolveY <= -0.06)
+        SolidSdfOut[c] = 10.0;
+    else
+        SolidSdfOut[c] = (baseD > 1.5) ? baseD : max(baseD, wp.y - cutCurr);
 }
 
 // -------------------- 2. 3D Navier-Stokes Wind Solver --------------------
 
 Texture3D<float> SolidSdf : register(t0);
-Texture3D<float2> SandVolRead : register(t1);   // .x = fill [0,1], .y = slide activity [0,1]
+Texture3D<float4> SandVolRead : register(t1);   // .x = fill [0,1], .y = slideActivity, .z = mineralTone [0,1], .w = age [0,1]
 Texture3D<float4> VelIn : register(t2);         // .xyz = u, .w = |omega|
 Texture3D<float> DivIn : register(t3);
 Texture3D<float> PresIn : register(t4);
+Texture3D<float> SandSdfRead : register(t5);
 
 RWTexture3D<float4> VelOut : register(u0);
 RWTexture3D<float> DivOut : register(u1);
@@ -449,7 +558,7 @@ void FluidProjectCS(uint3 id : SV_DispatchThreadID)
     VelOut[id] = v;
 }
 
-// Sample 16 world-space 3D fluid velocity probes (2 for wind-chime + 12 for cloth banner + 2 spare)
+// Sample 16 world-space 3D fluid velocity + live SandSdf probes (2 for wind-chime + 12 for cloth banner + 2 spare)
 StructuredBuffer<float4> ProbePoints : register(t13);
 RWStructuredBuffer<float4> ProbeVelocities : register(u6);
 
@@ -457,9 +566,25 @@ RWStructuredBuffer<float4> ProbeVelocities : register(u6);
 void SampleWindProbesCS(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= 16u) return;
+    if (id.x == 14u)
+    {
+        // Aggregate live GPU avalanche/slide activity across a 4x4 interior grid for sympathetic granular slip audio!
+        float slideSum = 0.0;
+        [unroll] for (int gz = 0; gz < 4; gz++)
+        [unroll] for (int gx = 0; gx < 4; gx++)
+        {
+            float3 sp = float3(lerp(-0.85, 0.75, float(gx) / 3.0), 0.08, lerp(-0.65, 0.65, float(gz) / 3.0));
+            slideSum += SlideVolRead.SampleLevel(LinearClamp, saturate(UvFromWorld(sp)), 0);
+        }
+        ProbeVelocities[14] = float4(0.0, 0.0, 0.0, slideSum / 16.0);
+        return;
+    }
+
     float3 wp = ProbePoints[id.x].xyz;
-    float3 u = VelIn.SampleLevel(LinearClamp, saturate(UvFromWorld(wp)), 0).xyz;
-    ProbeVelocities[id.x] = float4(u, 0.0);
+    float3 uv = saturate(UvFromWorld(wp));
+    float3 u = VelIn.SampleLevel(LinearClamp, uv, 0).xyz;
+    float dSand = SandSdfRead.SampleLevel(LinearClamp, uv, 0);
+    ProbeVelocities[id.x] = float4(u, dSand);
 }
 
 // -------------------- 3. Wind Contour Filaments --------------------
@@ -495,8 +620,6 @@ float3 SampleTotalSdfGrad(float3 wp, Texture3D<float> solidTex, Texture3D<float>
     float gl = length(g);
     return gl > 1e-6 ? g / gl : float3(0, 1, 0);
 }
-
-Texture3D<float> SandSdfRead : register(t5);
 
 [numthreads(64, 1, 1)]
 void ContourInitCS(uint3 id : SV_DispatchThreadID)
@@ -631,14 +754,17 @@ void ContourStepCS(uint3 id : SV_DispatchThreadID)
 struct Grain
 {
     float3 Pos;
-    float Active; // > 0 active, <= 0 waiting to spawn
+    float Active; // <=0 inactive; 1.0 windblown; 2.0 scoured
     float3 Vel;
     float Seed;
+    float3 Albedo; // exact linear RGB color of this grain!
+    float Pad;
 };
 
 RWStructuredBuffer<Grain> Grains : register(u0);
-RWTexture3D<uint> DepositGrid : register(u1);
+RWTexture3D<uint> DepositGrid : register(u1);   // (count << 16) | sumR_8bit
 RWTexture3D<uint> ErodeGridRW : register(u5);
+RWTexture3D<uint> DepositGbRW : register(u7);   // (sumG_8bit << 16) | sumB_8bit
 
 //Quantum of voxel volume per grain (shared between deposition & wind scouring for exact mass conservation!)
 static const float GrainQuantum = 0.050;
@@ -653,6 +779,8 @@ void GrainInitCS(uint3 id : SV_DispatchThreadID)
     g.Active = 0.0;
     g.Vel = float3(0, 0, 0);
     g.Seed = Hash01(h);
+    g.Albedo = float3(0.80, 0.61, 0.36);
+    g.Pad = 0.0;
     Grains[id.x] = g;
 }
 
@@ -663,11 +791,12 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
 
     Grain g = Grains[id.x];
     uint rng = HashU(id.x * 1664525u + FrameIndex * 1013904223u + (uint)(Seed * 4096.0));
+    bool isSnow = (RenderExtra.y > 0.5);
 
     if (g.Active <= 0.0)
     {
         // First 20,480 threads (bijectively mapped 1-to-1 onto GX*GZ = 160*128 columns!) handle
-        // physical wind scouring / re-entrainment of EXISTING resting sand during high-speed blows!
+        // physical wind scouring / re-entrainment of EXISTING resting sand (preserving exact voxel RGB!)
         if (id.x < 20480u)
         {
             uint col = (id.x * 16777619u + FrameIndex * 49979693u) % 20480u;
@@ -676,19 +805,20 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
 
             if (rx > 1 && rx < GX - 2 && rz > 1 && rz < GZ - 2)
             {
-                // Locate topmost exposed resting sand cell in this column (roofs, shoulders, or floor dunes)
                 int topY = -1;
                 float topFill = 0.0;
+                float3 topRgb = float3(0.8, 0.6, 0.4);
                 [loop] for (int ry = GY - 2; ry >= 0; ry--)
                 {
                     int3 cTest = int3(rx, ry, rz);
                     if (SolidSdf[cTest] > 0.0)
                     {
-                        float f = SandVolRead[cTest].x;
-                        if (f >= GrainQuantum * 0.95)
+                        float4 svTest = SandVolRead[cTest];
+                        if (svTest.x >= GrainQuantum * 0.95)
                         {
                             topY = ry;
-                            topFill = f;
+                            topFill = svTest.x;
+                            topRgb = svTest.yzw / svTest.x;
                             break;
                         }
                     }
@@ -701,24 +831,26 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
                     float3 uLocal = (length(u2) > length(u1)) ? u2 : u1;
                     float spdLocal = length(uLocal);
 
-                    // Exposed elevated caps & windward crests scour readily when a high-speed gust hits
                     float scourBoost = WeatherExtra.x;
+                    float sweep = TransitionParams.w;
                     float elevBias = (topY >= 3) ? 0.28 : 0.0;
-                    float thresh = lerp(1.90, 1.15, saturate(scourBoost * 0.90)) - elevBias;
+                    float thresh = lerp(1.90, 1.05, saturate(scourBoost * 0.72)) - elevBias - sweep * 0.85;
 
-                    float scourProb = saturate((spdLocal - thresh) * 0.65) * saturate(0.22 + scourBoost * 0.90);
+                    float scourProb = saturate((spdLocal - thresh) * 0.68) * saturate(0.22 + scourBoost * 0.85 + sweep * 0.90);
                     if (Hash01(rng + 53u) < scourProb)
                     {
-                        InterlockedAdd(ErodeGridRW[int3(rx, topY, rz)], 1u);
+                        uint pluckCount = (sweep > 0.65) ? 3u : 1u;
+                        InterlockedAdd(ErodeGridRW[int3(rx, topY, rz)], pluckCount);
 
                         float3 cellBase = BoxMin + float3(float(rx) + 0.5, float(topY) + topFill + 0.22, float(rz) + 0.5) * VoxelSize;
                         float3 jitter = float3(Hash01(rng + 61u) - 0.5, 0.0, Hash01(rng + 67u) - 0.5) * VoxelSize;
-                        float lift = lerp(0.38, 1.25, Hash01(rng + 73u)) * saturate(spdLocal * 0.40);
+                        float lift = lerp(0.38, 1.35, Hash01(rng + 73u)) * saturate(spdLocal * 0.42);
                         float3 scatter = (float3(Hash01(rng + 79u), 0.5, Hash01(rng + 83u)) - 0.5) * (0.48 * saturate(Turbulence));
 
                         g.Pos = cellBase + jitter;
-                        g.Vel = uLocal * lerp(0.50, 0.92, Hash01(rng + 89u)) + float3(0.0, lift, 0.0) + scatter;
-                        g.Active = 1.6; // marks scoured grain
+                        g.Vel = uLocal * lerp(0.55, 1.05, Hash01(rng + 89u)) + float3(0.0, lift, 0.0) + scatter;
+                        g.Albedo = topRgb;
+                        g.Active = 2.0;
                         Grains[id.x] = g;
                         return;
                     }
@@ -728,15 +860,45 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
             return;
         }
 
-        // Remaining 110,592 threads spawn EXTERNAL windborne sand in heterogeneous billowing plumes
-        // (SandRate becomes 0 during DryGale blows, ~0.04 during LaminarCalm, and bursts in SandSquall!)
+        // During Dissolving / Sweeping (SweepStrength > 0.1), idle external-plume threads ALSO emit visual
+        // windborne spray in the exact RGB color of the dissolving solid / sweeping dune!
+        if (TransitionParams.w > 0.10)
+        {
+            int sx = (int)(Hash01(rng + 17u) * float(GX - 4)) + 2;
+            int sz = (int)(Hash01(rng + 29u) * float(GZ - 4)) + 2;
+            int sTopY = -1;
+            float3 sRgb = float3(0.5, 0.5, 0.5);
+            [loop] for (int sy = GY - 2; sy >= 0; sy--)
+            {
+                float4 svS = SandVolRead[int3(sx, sy, sz)];
+                if (svS.x > 0.08 && SolidSdf[int3(sx, sy, sz)] > 0.0)
+                {
+                    sTopY = sy;
+                    sRgb = svS.yzw / svS.x;
+                    break;
+                }
+            }
+            if (sTopY >= 0 && Hash01(rng + 37u) < 0.055 * TransitionParams.w)
+            {
+                float3 spPos = WorldFromCell(int3(sx, sTopY, sz))
+                             + float3(Hash01(rng + 41u) - 0.5, 0.4, Hash01(rng + 43u) - 0.5) * VoxelSize;
+                float3 uSp = VelIn[int3(sx, min(GY - 1, sTopY + 1), sz)].xyz;
+                g.Pos = spPos;
+                g.Vel = uSp * lerp(0.65, 1.15, Hash01(rng + 47u)) + float3(0.0, lerp(0.25, 1.10, Hash01(rng + 59u)), 0.0);
+                g.Albedo = sRgb;
+                g.Active = 2.0;
+            }
+            Grains[id.x] = g;
+            return;
+        }
+
+        // Remaining 110,592 threads spawn EXTERNAL windborne sand/snow in heterogeneous billowing plumes
         float rH = Hash01(rng + 5u);
         float y0 = (rH < 0.55)
             ? lerp(0.015, 0.52, pow(rH / 0.55, 1.25))
             : lerp(0.48, 1.18, (rH - 0.55) / 0.45);
         float3 p0 = SampleUpwindEntryPoint(rng + 13u, y0, 0.90);
 
-        // Evaluate heterogeneous external plume concentration at entry point p0
         float zCross = p0.z * WindDir.x - (p0.x - BoxMin.x) * WindDir.z;
         float dy0 = (p0.y - SandPlume0.x) * SandPlume0.z;
         float dz0 = (zCross - SandPlume0.y) * SandPlume0.w;
@@ -745,7 +907,6 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
 
         float billow = Noise3(p0 * 3.4 - WindDir * (Time * 1.9) + Seed);
         float plumeMask = max(exp(-(dy0 * dy0 + dz0 * dz0)), exp(-(dy1 * dy1 + dz1 * dz1)) * 0.85);
-        // Mix localized streamers (84%) with subtle ambient drift (16%)
         float spatialSand = (0.16 + 1.85 * plumeMask) * (0.42 + 1.18 * billow);
 
         float spawnProb = SandRate * spatialSand * saturate(WindSpeed / 1.5) * 0.030;
@@ -754,32 +915,38 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
             float3 u0 = InflowVelocity(p0);
             g.Pos = p0;
             g.Vel = u0 * lerp(0.84, 1.05, Hash01(rng + 41u));
+            float grainMineral = clamp(RenderExtra.z + (g.Seed - 0.5) * 0.08, 0.01, 0.98);
+            g.Albedo = WindblownMediumAlbedo(Palette, grainMineral, isSnow);
             g.Active = 1.0;
         }
         Grains[id.x] = g;
         return;
     }
 
-    // Substepped aerodynamic integration (gravity + linear/quadratic Bagnold drag)
+    // Substepped aerodynamic integration (gravity + linear/quadratic drag; buoyant helical drift in Snow mode)
     float subDt = Dt * 0.5;
     [unroll] for (int sub = 0; sub < 2; sub++)
     {
         float3 uv = saturate(UvFromWorld(g.Pos));
         float3 uWind = VelIn.SampleLevel(LinearClamp, uv, 0).xyz;
 
-        // Fine suspended grains stay aloft in free-stream wind and rain out when wind slows in wakes!
-        float dragCoeff = lerp(2.8, 5.6, g.Seed);
-        float grav = lerp(2.25, 1.05, g.Seed);
+        float dragCoeff = isSnow ? lerp(4.6, 8.2, g.Seed) : lerp(2.8, 5.6, g.Seed);
+        float grav      = isSnow ? lerp(1.02, 0.44, g.Seed) : lerp(2.25, 1.05, g.Seed);
 
         float3 rel = uWind - g.Vel;
         float relSpd = length(rel);
         float3 drag = dragCoeff * (1.0 + 0.36 * relSpd) * rel;
 
-        // Subtle turbulent micro-flutter
+        // Subtle turbulent micro-flutter + gentle helical flake drift in Snow mode
         float3 flutter = (float3(
             Hash01(rng + (uint)sub * 31u + 3u),
             Hash01(rng + (uint)sub * 31u + 7u),
             Hash01(rng + (uint)sub * 31u + 13u)) - 0.5) * (0.45 * saturate(length(uWind) * 0.4));
+        if (isSnow)
+        {
+            float swP = Time * 3.6 + g.Seed * 37.0 + g.Pos.y * 5.0;
+            flutter += float3(cos(swP) * 0.32, sin(swP * 1.6) * 0.14, sin(swP) * 0.32);
+        }
 
         g.Vel += subDt * (float3(0.0, -grav, 0.0) + drag + flutter);
         g.Pos += subDt * g.Vel;
@@ -792,7 +959,7 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
             break;
         }
 
-        // Collide with floor, sculptures, Platonic solids, and growing sand drifts
+        // Collide with floor, sculptures, Platonic solids, and growing drifts
         float dSurf;
         float3 nSurf = SampleTotalSdfGrad(g.Pos, SolidSdf, SandSdfRead, dSurf);
 
@@ -805,8 +972,6 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
             float impactSpd = length(g.Vel);
 
             float3 uShear = VelIn.SampleLevel(LinearClamp, saturate(UvFromWorld(g.Pos + nSurf * (VoxelSize * 1.6))), 0).xyz;
-            // Use ABSOLUTE physical air speed (m/s), NOT normalized ratio, so LaminarCalm settles grains
-            // gently while high-speed DryGale blasts keep grains saltating until they reach deep leeward shelter!
             float shearSpd = length(uShear);
             float solidNear = SolidSdf.SampleLevel(LinearClamp, saturate(UvFromWorld(g.Pos)), 0);
             float sandNear  = SandSdfRead.SampleLevel(LinearClamp, saturate(UvFromWorld(g.Pos)), 0);
@@ -817,22 +982,28 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
             float trapChance = 0.0;
             if (onSculpture)
             {
-                if (nSurf.y > 0.75)
+                // Cohesive snow clings to slightly steeper brows & curls (~51 deg) than dry sand (~41 deg)
+                float minNy = isSnow ? 0.62 : 0.75;
+                if (nSurf.y > minNy)
                 {
-                    trapChance = saturate((1.90 - shearSpd) * 0.65) * saturate((nSurf.y - 0.72) * 3.8);
+                    trapChance = saturate((2.00 - shearSpd) * 0.68) * saturate((nSurf.y - (minNy - 0.03)) * 3.8);
                 }
             }
             else
             {
-                bool nearObstacleApron = (solidNear < 0.14) && (shearSpd < 1.55);
-                bool inLeewardWake = (shearSpd < 1.34) && (solidNear < 0.92 || onExistingDrift);
-                bool onDuneSlipFace = onExistingDrift && (shearSpd < 1.44);
+                float maxShearWake = isSnow ? 1.52 : 1.34;
+                bool nearObstacleApron = (solidNear < 0.14) && (shearSpd < 1.62);
+                bool inLeewardWake = (shearSpd < maxShearWake) && (solidNear < 0.92 || onExistingDrift);
+                bool onDuneSlipFace = onExistingDrift && (shearSpd < (isSnow ? 1.58 : 1.44));
 
-                if ((nearObstacleApron || inLeewardWake || onDuneSlipFace) && nSurf.y > 0.52)
+                if ((nearObstacleApron || inLeewardWake || onDuneSlipFace) && nSurf.y > (isSnow ? 0.44 : 0.52))
                 {
-                    trapChance = saturate((1.58 - shearSpd) * 1.15) * saturate(1.55 - impactSpd * 0.38);
+                    trapChance = saturate((1.65 - shearSpd) * 1.15) * saturate(1.65 - impactSpd * 0.35);
                 }
             }
+
+            // During the final Sweep gale, suppress floor re-trapping so saltating grains race cleanly out of the box!
+            trapChance *= saturate(1.0 - TransitionParams.w * 1.35);
 
             if (trapChance > 0.0 && Hash01(rng + 99u + (uint)sub) < trapChance)
             {
@@ -843,14 +1014,17 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
                 }
                 if (InGrid(cell) && SolidSdf[cell] > -VoxelSize * 0.20)
                 {
-                    InterlockedAdd(DepositGrid[cell], 1u);
+                    uint qR = clamp((uint)round(saturate(g.Albedo.r) * 255.0), 0u, 255u);
+                    uint qG = clamp((uint)round(saturate(g.Albedo.g) * 255.0), 0u, 255u);
+                    uint qB = clamp((uint)round(saturate(g.Albedo.b) * 255.0), 0u, 255u);
+                    InterlockedAdd(DepositGrid[cell], (1u << 16) | qR);
+                    InterlockedAdd(DepositGbRW[cell], (qG << 16) | qB);
                     g.Active = 0.0;
                     break;
                 }
             }
 
-            // Otherwise SALTATE! On steep statue walls, absorb energy so sand trickles down into crevices/laps/aprons;
-            // on flat exposed floor, hop briskly downwind!
+            // Otherwise bounce/saltate (snow damps nearly dead on contact; dry sand saltates briskly!)
             if (vn < 0.0)
             {
                 float3 randDir = normalize(float3(
@@ -859,8 +1033,8 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
                     Hash01(rng + 107u) - 0.5));
                 if (dot(randDir, nSurf) < 0.0) randDir = -randDir;
 
-                float restitution = onSculpture ? 0.14 : 0.34;
-                float friction = onSculpture ? 0.38 : 0.78;
+                float restitution = isSnow ? 0.05 : (onSculpture ? 0.14 : 0.34);
+                float friction    = isSnow ? 0.28 : (onSculpture ? 0.38 : 0.78);
                 g.Vel = vTang * friction - vn * restitution * lerp(nSurf, randDir, 0.30);
             }
         }
@@ -871,23 +1045,26 @@ void GrainStepCS(uint3 id : SV_DispatchThreadID)
 
 // -------------------- 5. Volumetric Resting Sand, Overhang Packing & Hysteretic Avalanches --------------------
 
-RWTexture3D<float2> SandVolWrite : register(u0); // .x = fill [0,1], .y = slideActivity [0,1]
+RWTexture3D<float4> SandVolWrite : register(u0); // .x = fill [0,1], .yzw = exact linear RGB albedo!
 RWTexture3D<uint> DepositGridRW : register(u1);
 RWTexture3D<float4> FluxCard : register(u2);     // +X, -X, +Z, -Z outgoing mass from cell
 RWTexture3D<float4> FluxDiag : register(u3);     // +X+Z, -X+Z, +X-Z, -X-Z outgoing mass
 RWTexture3D<float> SandSdfWrite : register(u4);
+RWTexture3D<float> SlideVolWrite : register(u6);
 
 [numthreads(8, 8, 8)]
 void SandClearCS(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= (uint)GX || id.y >= (uint)GY || id.z >= (uint)GZ) return;
-    SandVolWrite[id] = float2(0.0, 0.0);
+    SandVolWrite[id] = 0.0;
+    SlideVolWrite[id] = 0.0;
     DepositGridRW[id] = 0u;
+    DepositGbRW[id] = 0u;
     ErodeGridRW[id] = 0u;
     SandSdfWrite[id] = 10.0;
 }
 
-// Column pass 1: integrate atomic deposits & scoured ejections, and pack vertically onto floor & 3D overhangs!
+// Column pass 1: integrate RGB particle deposits, newly sandified solid voxels (in exact solid color!), & gravity packing
 [numthreads(16, 1, 16)]
 void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
 {
@@ -895,32 +1072,53 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
     int z = (int)id.z;
     if (x >= GX || z >= GZ) return;
 
-    // Drain open downwind & side border rim so excess sand exits cleanly at the wireframe border
     if (x >= GX - 1 || z == 0 || z >= GZ - 1)
     {
         for (int y = 0; y < GY; y++)
         {
             int3 c = int3(x, y, z);
             DepositGridRW[c] = 0u;
+            DepositGbRW[c] = 0u;
             ErodeGridRW[c] = 0u;
-            SandVolWrite[c] = float2(0.0, 0.0);
+            SandVolWrite[c] = 0.0;
+            SlideVolWrite[c] = 0.0;
         }
         return;
     }
 
+    float3 marbleCol, basaltCol, travCol, sandBase, sandShadow;
+    GetPaletteColors(Palette, marbleCol, basaltCol, travCol, sandBase, sandShadow);
+    bool dissolvingActive = (TransitionParams.x < 1.35);
+
     float colFill[GY];
     float colSlide[GY];
+    float3 colRgb[GY];
     bool colSolid[GY];
 
     [loop] for (int y = 0; y < GY; y++)
     {
         int3 c = int3(x, y, z);
-        uint dep = 0u;
+        uint rawDepR = 0u;
+        uint rawDepGB = 0u;
         uint ero = 0u;
-        InterlockedExchange(DepositGridRW[c], 0u, dep);
+        InterlockedExchange(DepositGridRW[c], 0u, rawDepR);
+        InterlockedExchange(DepositGbRW[c], 0u, rawDepGB);
         InterlockedExchange(ErodeGridRW[c], 0u, ero);
 
-        float2 prev = SandVolRead[c];
+        uint depCount = rawDepR >> 16;
+        float3 depRgb = sandBase;
+        if (depCount > 0u)
+        {
+            float invC = 1.0 / (float(depCount) * 255.0);
+            depRgb = float3(
+                float(rawDepR & 0xFFFFu) * invC,
+                float(rawDepGB >> 16) * invC,
+                float(rawDepGB & 0xFFFFu) * invC);
+        }
+
+        float4 prev = SandVolRead[c];
+        float3 prevRgb = (prev.x > 1e-5) ? (prev.yzw / prev.x) : sandBase;
+        float prevSlide = SlideVolRead[c];
         bool solid = (SolidSdf[c] <= 0.0);
         colSolid[y] = solid;
 
@@ -928,34 +1126,53 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
         {
             colFill[y] = 0.0;
             colSlide[y] = 0.0;
+            colRgb[y] = 0.0;
         }
         else
         {
-            float net = (float(dep) - float(ero)) * GrainQuantum;
-            colFill[y] = max(0.0, prev.x + net);
+            float remAfterEro = max(0.0, prev.x - float(ero) * GrainQuantum);
+            float addMass = float(depCount) * GrainQuantum;
+            float3 rgbAcc = remAfterEro * prevRgb + addMass * depRgb;
+            float totMass = remAfterEro + addMass;
+
+            // If the descending top-down dissolution front just crossed this solid voxel, convert it
+            // into sand of the EXACT same RGB color as that solid!
+            if (dissolvingActive)
+            {
+                float3 wp = WorldFromCell(c);
+                float2 bs = BaseSolidIn[c];
+                if (bs.x <= 0.0)
+                {
+                    float cutCurr = DissolveCutHeight(wp, TransitionParams.x);
+                    float cutPrev = DissolveCutHeight(wp, TransitionParams.y);
+                    if (wp.y >= cutCurr && wp.y < cutPrev)
+                    {
+                        float solidSandMass = 9.0 * GrainQuantum; // 0.45 loose bulk
+                        float3 exactSolidRgb = SolidAlbedoFromMatKind(bs.y, marbleCol, basaltCol, travCol);
+                        rgbAcc += solidSandMass * exactSolidRgb;
+                        totMass += solidSandMass;
+                    }
+                }
+            }
+
+            colFill[y] = totMass;
+            colRgb[y] = (totMass > 1e-5) ? (rgbAcc / totMass) : prevRgb;
+
             float eroAct = (ero > 0u) ? 0.55 : 0.0;
-            colSlide[y] = max(eroAct, prev.y * 0.90);
+            colSlide[y] = max(eroAct, prevSlide * 0.90);
         }
     }
 
-    // Settle unsupported sand downward within each air interval between solid overhangs!
-    // Sweep bottom-to-top per contiguous non-solid segment [segStart .. segEnd]
+    // Settle unsupported sand downward within each air interval between solid overhangs, preserving packed RGB strata!
     int ys = 0;
     while (ys < GY)
     {
         if (colSolid[ys]) { ys++; continue; }
 
         int segStart = ys;
-        float totalMass = 0.0;
-        float maxSlide = 0.0;
-        while (ys < GY && !colSolid[ys])
-        {
-            //Wait: only compact contiguous resting pile + sand within 2 cells above it so high falling avalanche drops step down fast (4 cells/frame) rather than teleporting through huge arches instantaneously!
-            ys++;
-        }
+        while (ys < GY && !colSolid[ys]) ys++;
         int segEnd = ys - 1;
 
-        // Fast bounded gravity fall (up to 4 cells per step) + bottom-up compaction of resting stack
         for (int pIter = 0; pIter < 3; pIter++)
         {
             for (int k = segStart; k < segEnd; k++)
@@ -964,7 +1181,12 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
                 {
                     float room = 1.0 - colFill[k];
                     float move = min(room, colFill[k + 1]);
-                    colFill[k] += move;
+                    float prevBelow = colFill[k];
+                    float newBelow = prevBelow + move;
+
+                    colRgb[k] = (newBelow > 1e-5) ? ((prevBelow * colRgb[k] + move * colRgb[k + 1]) / newBelow) : colRgb[k + 1];
+
+                    colFill[k] = newBelow;
                     colFill[k + 1] -= move;
                     if (move > 0.01)
                         colSlide[k] = max(colSlide[k], max(colSlide[k + 1], 0.45));
@@ -972,12 +1194,14 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
             }
         }
 
-        // Excess mass exceeding segment ceiling spills excess cleanly
         for (int k = segStart; k <= segEnd; k++)
         {
             if (colFill[k] > 1.0 && k + 1 <= segEnd)
             {
-                colFill[k + 1] += (colFill[k] - 1.0);
+                float spill = colFill[k] - 1.0;
+                float newUp = colFill[k + 1] + spill;
+                colRgb[k + 1] = (newUp > 1e-5) ? ((colFill[k + 1] * colRgb[k + 1] + spill * colRgb[k]) / newUp) : colRgb[k];
+                colFill[k + 1] = newUp;
                 colFill[k] = 1.0;
             }
             else
@@ -987,9 +1211,30 @@ void SandColumnPackCS(uint3 id : SV_DispatchThreadID)
         }
     }
 
+    if (TransitionParams.w > 0.68)
+    {
+        float sweepProg = saturate((TransitionParams.w - 0.68) / 0.32);
+        float upwindBias = lerp(1.45, 0.75, float(x) / float(GX));
+        float sweepDeflate = (1.6 + 2.8 * sweepProg) * upwindBias * Dt;
+        for (int yd = GY - 1; yd >= 0; yd--)
+        {
+            if (!colSolid[yd] && colFill[yd] > 0.0)
+            {
+                float take = min(colFill[yd], sweepDeflate);
+                colFill[yd] -= take;
+                colSlide[yd] = 1.0;
+                sweepDeflate -= take;
+                if (sweepDeflate <= 1e-4) break;
+            }
+        }
+    }
+
     [loop] for (int yw = 0; yw < GY; yw++)
     {
-        SandVolWrite[int3(x, yw, z)] = float2(colFill[yw], colSlide[yw]);
+        int3 cw = int3(x, yw, z);
+        // Premultiplied mass-RGB: empty cells store (0,0,0,0) so trilinear filtering never bleeds across boundaries!
+        SandVolWrite[cw] = float4(colFill[yw], colFill[yw] * colRgb[yw]);
+        SlideVolWrite[cw] = colSlide[yw];
     }
 }
 
@@ -1056,7 +1301,7 @@ void SandSlumpFluxCS(uint3 id : SV_DispatchThreadID)
     FluxDiag[c] = 0.0;
 
     if (SolidSdf[c] <= 0.0) return;
-    float2 sv = SandVolRead[c];
+    float4 sv = SandVolRead[c];
     if (sv.x <= 0.002) return;
 
     // Only top surface cells of a sand pile (air or empty above, or solid ceiling opening laterally) slump outward!
@@ -1064,7 +1309,7 @@ void SandSlumpFluxCS(uint3 id : SV_DispatchThreadID)
         return;
 
     float hSelf = float(c.y) + sv.x;
-    bool isSliding = (sv.y > 0.10);
+    bool isSliding = (SlideVolRead[c] > 0.10);
     float tanCritSelf = isSliding ? ReposeDynamicTan : ReposeStaticTan;
 
     // Find solid stone floor supporting this sand stack. Only true upward ledges (stone normal.y > 0.74,
@@ -1086,7 +1331,7 @@ void SandSlumpFluxCS(uint3 id : SV_DispatchThreadID)
         float gz = SolidSdf.SampleLevel(LinearClamp, saturate(UvFromWorld(wpSup + float3(0,0,e))), 0)
                  - SolidSdf.SampleLevel(LinearClamp, saturate(UvFromWorld(wpSup - float3(0,0,e))), 0);
         float3 nStone = normalize(float3(gx, gy, gz) + float3(0, 1e-6, 0));
-        if (nStone.y > 0.74)
+        if (nStone.y > (RenderExtra.y > 0.5 ? 0.62 : 0.74))
             brinkFloor = float(ySupport) - 0.08;
     }
 
@@ -1120,7 +1365,7 @@ void SandSlumpFluxCS(uint3 id : SV_DispatchThreadID)
 
             // Neighbor avalanche state lowers local critical angle (contagious avalanche propagation!)
             float nbrSlide = (nx >= 0 && nx < GX && nz >= 0 && nz < GZ)
-                ? SandVolRead[int3(nx, max(0, min(GY - 1, (int)floor(hNbr))), nz)].y : 0.0;
+                ? SlideVolRead[int3(nx, max(0, min(GY - 1, (int)floor(hNbr))), nz)] : 0.0;
             float tanCrit = (isSliding || nbrSlide > 0.12) ? ReposeDynamicTan : tanCritSelf;
 
             float ex = (hSelf - hNbr) - dists[k] * tanCrit;
@@ -1154,7 +1399,13 @@ void SandSlumpFluxCS(uint3 id : SV_DispatchThreadID)
 Texture3D<float4> FluxCardIn : register(t6);
 Texture3D<float4> FluxDiagIn : register(t7);
 
-// Pass 3: Strictly mass-conserving gather of lateral avalanche fluxes
+float3 UnpremulCellRgb(int3 nc)
+{
+    float4 n = SandVolRead[nc];
+    return (n.x > 1e-5) ? (n.yzw / n.x) : 0.0;
+}
+
+// Pass 3: Strictly mass-conserving gather of lateral avalanche fluxes (carrying premultiplied exact RGB albedo!)
 [numthreads(8, 8, 8)]
 void SandApplyFluxCS(uint3 id : SV_DispatchThreadID)
 {
@@ -1162,33 +1413,71 @@ void SandApplyFluxCS(uint3 id : SV_DispatchThreadID)
     int3 c = int3(id);
     if (SolidSdf[c] <= 0.0)
     {
-        SandVolWrite[c] = float2(0.0, 0.0);
+        SandVolWrite[c] = 0.0;
+        SlideVolWrite[c] = 0.0;
         return;
     }
 
-    float2 sv = SandVolRead[c];
+    float4 sv = SandVolRead[c];
+    float3 selfRgb = (sv.x > 1e-5) ? (sv.yzw / sv.x) : 0.0;
+    float prevSlide = SlideVolRead[c];
     float4 outC = FluxCardIn[c];
     float4 outD = FluxDiagIn[c];
     float totalOut = dot(outC, 1.0) + dot(outD, 1.0);
+    float remMass = max(0.0, sv.x - totalOut);
 
-    // Incoming from 8 horizontal neighbors at the same elevation band y
-    // (SandColumnPackCS immediately drops incoming overhang flux down to the supporting ledge!)
     float totalIn = 0.0;
-    if (c.x > 0)              totalIn += FluxCardIn[c + int3(-1, 0, 0)].x; // neighbor's +X
-    if (c.x + 1 < GX)         totalIn += FluxCardIn[c + int3( 1, 0, 0)].y; // neighbor's -X
-    if (c.z > 0)              totalIn += FluxCardIn[c + int3( 0, 0,-1)].z; // neighbor's +Z
-    if (c.z + 1 < GZ)         totalIn += FluxCardIn[c + int3( 0, 0, 1)].w; // neighbor's -Z
+    float3 inRgbWeighted = 0.0;
 
-    if (c.x > 0 && c.z > 0)           totalIn += FluxDiagIn[c + int3(-1, 0,-1)].x; // +X+Z
-    if (c.x + 1 < GX && c.z > 0)      totalIn += FluxDiagIn[c + int3( 1, 0,-1)].y; // -X+Z
-    if (c.x > 0 && c.z + 1 < GZ)      totalIn += FluxDiagIn[c + int3(-1, 0, 1)].z; // +X-Z
-    if (c.x + 1 < GX && c.z + 1 < GZ) totalIn += FluxDiagIn[c + int3( 1, 0, 1)].w; // -X-Z
+    if (c.x > 0)
+    {
+        float f = FluxCardIn[c + int3(-1, 0, 0)].x;
+        totalIn += f; inRgbWeighted += f * UnpremulCellRgb(c + int3(-1, 0, 0));
+    }
+    if (c.x + 1 < GX)
+    {
+        float f = FluxCardIn[c + int3(1, 0, 0)].y;
+        totalIn += f; inRgbWeighted += f * UnpremulCellRgb(c + int3(1, 0, 0));
+    }
+    if (c.z > 0)
+    {
+        float f = FluxCardIn[c + int3(0, 0, -1)].z;
+        totalIn += f; inRgbWeighted += f * UnpremulCellRgb(c + int3(0, 0, -1));
+    }
+    if (c.z + 1 < GZ)
+    {
+        float f = FluxCardIn[c + int3(0, 0, 1)].w;
+        totalIn += f; inRgbWeighted += f * UnpremulCellRgb(c + int3(0, 0, 1));
+    }
 
-    float newFill = max(0.0, sv.x - totalOut + totalIn);
+    if (c.x > 0 && c.z > 0)
+    {
+        float f = FluxDiagIn[c + int3(-1, 0, -1)].x;
+        totalIn += f; inRgbWeighted += f * UnpremulCellRgb(c + int3(-1, 0, -1));
+    }
+    if (c.x + 1 < GX && c.z > 0)
+    {
+        float f = FluxDiagIn[c + int3(1, 0, -1)].y;
+        totalIn += f; inRgbWeighted += f * UnpremulCellRgb(c + int3(1, 0, -1));
+    }
+    if (c.x > 0 && c.z + 1 < GZ)
+    {
+        float f = FluxDiagIn[c + int3(-1, 0, 1)].z;
+        totalIn += f; inRgbWeighted += f * UnpremulCellRgb(c + int3(-1, 0, 1));
+    }
+    if (c.x + 1 < GX && c.z + 1 < GZ)
+    {
+        float f = FluxDiagIn[c + int3(1, 0, 1)].w;
+        totalIn += f; inRgbWeighted += f * UnpremulCellRgb(c + int3(1, 0, 1));
+    }
+
+    float newFill = remMass + totalIn;
+    float3 newPremulRgb = remMass * selfRgb + inRgbWeighted;
     float fluxMag = totalOut + totalIn;
-    float newSlide = (fluxMag > 0.004) ? saturate(sv.y + fluxMag * 8.0 + 0.35) : (sv.y * 0.85);
+    float newSlide = (fluxMag > 0.004) ? saturate(prevSlide + fluxMag * 8.0 + 0.35) : (prevSlide * 0.85);
 
-    SandVolWrite[c] = float2(newFill, newSlide);
+    SandVolWrite[c] = float4(newFill, newPremulRgb);
+    SlideVolWrite[c] = newSlide;
 }
 
 // Pass 4: Build continuous sub-voxel 3D Sand SDF (feather-smooth through zero at floor margins & flush against stone!)
@@ -1319,59 +1608,153 @@ void SandSmoothSdfCS(uint3 id : SV_DispatchThreadID)
     SandSdfWrite[c] = acc / wSum;
 }
 
-// -------------------- 6. 3D Rendering: Sculptures, Sand Raymarcher, Particles, Contours & Vitrine --------------------
+// -------------------- 5b. 3-D Volumetric Airborne Sand Plume Shadow & Tyndall Scatter Grid (80x40x64) --------------------
 
-void GetPaletteColors(uint pal, out float3 marbleCol, out float3 basaltCol, out float3 travCol, out float3 sandBright, out float3 sandShadow)
+static const int3 AirDimI = int3(80, 40, 64);
+static const float3 AirDimF = float3(80.0, 40.0, 64.0);
+
+StructuredBuffer<Grain> GrainsSRV : register(t9);
+Texture2D<float2> ShadowMapTex : register(t11); // .x = light NDC depth [0,1], .y = caster opacity
+Texture3D<float2> AirTransVol : register(t12);  // .x = Beer-Lambert transmittance, .y = sunlit dust scatter
+
+RWTexture3D<uint> AirCountRW : register(u0);
+Texture3D<uint> AirCountIn : register(t0);
+RWTexture3D<float2> AirTransOut : register(u0);
+
+// Rotated Vogel-disk PCF lookup against 1024x1024 light-space shadow map (sculptures, polyhedra, chime & cloth flag!)
+float SampleMeshShadowPCF(float3 worldPos, float3 biasDir, int tapCount)
 {
-    if (pal == 1) // Ochre & Slate
+    float4 lClip = mul(float4(worldPos + biasDir * 0.008, 1.0), LightViewProj);
+    float3 ndc = lClip.xyz / max(1e-5, lClip.w);
+    float2 uv = float2(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
+    if (any(uv < 0.002) || any(uv > 0.998) || ndc.z <= 0.0 || ndc.z >= 1.0)
+        return 1.0;
+
+    float2 baseTexel = uv * 1024.0;
+    float rot = Hash31(floor(worldPos * 512.0)) * 6.2831853;
+    float zRecv = ndc.z - 0.0026;
+    float occSum = 0.0;
+    float invN = 1.0 / float(tapCount);
+
+    [loop] for (int i = 0; i < tapCount; i++)
     {
-        marbleCol  = float3(0.46, 0.48, 0.52);
-        basaltCol  = float3(0.10, 0.11, 0.14);
-        travCol    = float3(0.38, 0.39, 0.42);
-        sandBright = float3(0.88, 0.56, 0.28);
-        sandShadow = float3(0.24, 0.13, 0.06);
+        float r = sqrt((float(i) + 0.5) * invN) * 2.15;
+        float theta = float(i) * 2.3999632 + rot;
+        float2 off = float2(cos(theta), sin(theta)) * r;
+        int2 px = clamp(int2(baseTexel + off), int2(0, 0), int2(1023, 1023));
+        float2 sm = ShadowMapTex.Load(int3(px, 0));
+        if (zRecv > sm.x)
+            occSum += sm.y;
     }
-    else if (pal == 2) // Volcanic Basalt (black volcanic sand against pale Carrara marble!)
-    {
-        marbleCol  = float3(0.74, 0.74, 0.73);
-        basaltCol  = float3(0.44, 0.46, 0.50);
-        travCol    = float3(0.60, 0.59, 0.57);
-        sandBright = float3(0.16, 0.155, 0.15);
-        sandShadow = float3(0.03, 0.03, 0.035);
-    }
-    else if (pal == 3) // Bone & Ash
-    {
-        marbleCol  = float3(0.38, 0.38, 0.37);
-        basaltCol  = float3(0.10, 0.10, 0.11);
-        travCol    = float3(0.30, 0.30, 0.29);
-        sandBright = float3(0.82, 0.78, 0.70);
-        sandShadow = float3(0.20, 0.19, 0.17);
-    }
-    else // 0: Silica & Marble (cool museum marble + dark basalt solids + warm golden desert quartz)
-    {
-        marbleCol  = float3(0.52, 0.54, 0.58);
-        basaltCol  = float3(0.12, 0.13, 0.16);
-        travCol    = float3(0.44, 0.45, 0.48);
-        sandBright = float3(0.90, 0.70, 0.42);
-        sandShadow = float3(0.26, 0.17, 0.09);
-    }
+
+    return clamp(1.0 - (occSum * invN) * 0.92, 0.08, 1.0);
 }
 
-float SoftSceneShadow(float3 worldPos, float3 lightDir, Texture3D<float> solidTex, Texture3D<float> sandTex)
+// Conservative heightfield-SDF march for dune-on-dune slip-face & overhang self-shadows
+float SampleDuneShadow(float3 worldPos, float3 lightDir, Texture3D<float> sandTex, int steps, float tStart)
 {
     float res = 1.0;
-    float t = 0.028;
-    [unroll] for (int i = 0; i < 16; i++)
+    float t = tStart;
+    [loop] for (int i = 0; i < steps; i++)
     {
         float3 p = worldPos + lightDir * t;
-        if (any(p < BoxMin - 0.05) || any(p > BoxMax + 0.05)) break;
-        float3 uv = saturate(UvFromWorld(p));
-        float d = min(solidTex.SampleLevel(LinearClamp, uv, 0), sandTex.SampleLevel(LinearClamp, uv, 0));
-        if (d < 0.001) return 0.08;
-        res = min(res, 7.5 * d / t);
-        t += clamp(d, 0.022, 0.11);
+        if (any(p < BoxMin - 0.03) || any(p > BoxMax + 0.03)) break;
+        float d = sandTex.SampleLevel(LinearClamp, saturate(UvFromWorld(p)), 0);
+        if (d < -0.0025) return 0.08;
+        res = min(res, 10.5 * max(0.0, d + 0.0015) / t);
+        t += clamp(max(d, 0.0) * 0.55, 0.015, 0.062);
     }
     return clamp(res, 0.08, 1.0);
+}
+
+[numthreads(8, 8, 8)]
+void AirClearCS(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= 80u || id.y >= 40u || id.z >= 64u) return;
+    AirCountRW[id] = 0u;
+}
+
+[numthreads(256, 1, 1)]
+void GrainSplatAirCS(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= GrainCount) return;
+    Grain g = GrainsSRV[id.x];
+    if (g.Active <= 0.0) return;
+
+    float3 uv = UvFromWorld(g.Pos);
+    if (any(uv < 0.0) || any(uv >= 1.0)) return;
+    int3 ac = clamp(int3(uv * AirDimF), int3(0, 0, 0), AirDimI - 1);
+    InterlockedAdd(AirCountRW[ac], 1u);
+}
+
+float SampleAirDensitySmooth(float3 wp)
+{
+    float3 fc = saturate(UvFromWorld(wp)) * AirDimF - 0.5;
+    int3 baseC = int3(floor(fc));
+    float3 fracC = frac(fc);
+
+    float c000 = float(AirCountIn[clamp(baseC + int3(0, 0, 0), int3(0,0,0), AirDimI - 1)]);
+    float c100 = float(AirCountIn[clamp(baseC + int3(1, 0, 0), int3(0,0,0), AirDimI - 1)]);
+    float c010 = float(AirCountIn[clamp(baseC + int3(0, 1, 0), int3(0,0,0), AirDimI - 1)]);
+    float c110 = float(AirCountIn[clamp(baseC + int3(1, 1, 0), int3(0,0,0), AirDimI - 1)]);
+    float c001 = float(AirCountIn[clamp(baseC + int3(0, 0, 1), int3(0,0,0), AirDimI - 1)]);
+    float c101 = float(AirCountIn[clamp(baseC + int3(1, 0, 1), int3(0,0,0), AirDimI - 1)]);
+    float c011 = float(AirCountIn[clamp(baseC + int3(0, 1, 1), int3(0,0,0), AirDimI - 1)]);
+    float c111 = float(AirCountIn[clamp(baseC + int3(1, 1, 1), int3(0,0,0), AirDimI - 1)]);
+
+    float c00 = lerp(c000, c100, fracC.x);
+    float c10 = lerp(c010, c110, fracC.x);
+    float c01 = lerp(c001, c101, fracC.x);
+    float c11 = lerp(c011, c111, fracC.x);
+    return lerp(lerp(c00, c10, fracC.y), lerp(c01, c11, fracC.y), fracC.z);
+}
+
+// Beer-Lambert optical depth (.x) + shadow-masked Tyndall sunlit dust density (.y)!
+[numthreads(8, 8, 8)]
+void AirShadowCS(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= 80u || id.y >= 40u || id.z >= 64u) return;
+    float3 wp = BoxMin + ((float3(id) + 0.5) / AirDimF) * BoxSpan;
+    float3 L = normalize(KeyLightDir);
+    bool isSnow = (RenderExtra.y > 0.5);
+    float sigma = isSnow ? 0.0110 : 0.0145;
+
+    float tau = 0.0;
+    [unroll] for (int s = 1; s <= 22; s++)
+    {
+        float3 p = wp + L * (0.044 * float(s));
+        if (any(p < BoxMin) || any(p > BoxMax)) break;
+        tau += SampleAirDensitySmooth(p) * sigma;
+    }
+    float trans = clamp(exp(-tau), 0.46, 1.0);
+
+    float localDust = SampleAirDensitySmooth(wp);
+    float litScatter = 0.0;
+    if (localDust > 0.015)
+    {
+        float shM = SampleMeshShadowPCF(wp, L, 3);
+        float shD = SampleDuneShadow(wp, L, SandSdfRead, 6, 0.030);
+        float sh = saturate((min(shM, shD) - 0.08) / 0.92);
+        litScatter = saturate(localDust * 0.16) * trans * sh;
+    }
+
+    AirTransOut[id] = float2(trans, litScatter);
+}
+
+// -------------------- 6. 3D Rendering: Sculptures, Sand Raymarcher, Particles, Contours & Vitrine --------------------
+
+float SampleAirPlumeTransmittance(float3 worldPos)
+{
+    return AirTransVol.SampleLevel(LinearClamp, saturate(UvFromWorld(worldPos)), 0).x;
+}
+
+float EvalSceneShadow(float3 worldPos, float3 N, float3 lightDir, Texture3D<float> sandTex)
+{
+    float mapSh  = SampleMeshShadowPCF(worldPos, N, 9);
+    float nBias  = lerp(0.026, 0.015, saturate(dot(N, lightDir) * 2.2));
+    float duneSh = SampleDuneShadow(worldPos + N * nBias, lightDir, sandTex, 22, 0.028);
+    float airSh  = SampleAirPlumeTransmittance(worldPos + N * 0.020);
+    return min(mapSh, duneSh) * airSh;
 }
 
 struct MeshVsIn
@@ -1415,28 +1798,63 @@ MeshPsIn MeshVS(MeshVsIn vin)
     return oOut;
 }
 
+MeshPsIn ShadowVS(MeshVsIn vin)
+{
+    float4 wp = (ActiveObj < 6u) ? mul(float4(vin.Pos, 1.0), Objects[ActiveObj].World) : float4(vin.Pos, 1.0);
+    MeshPsIn oOut;
+    oOut.PosH = mul(wp, LightViewProj);
+    oOut.WorldPos = wp.xyz;
+    oOut.WorldNormal = vin.Normal;
+    oOut.AoCurv = float2(vin.Ao, vin.Curv);
+    return oOut;
+}
+
+float2 ShadowPS(MeshPsIn pin) : SV_Target0
+{
+    if (ActiveObj < 6u)
+    {
+        float cutDissolve = DissolveCutHeight(pin.WorldPos, TransitionParams.x);
+        if (pin.WorldPos.y > cutDissolve)
+            discard;
+    }
+    // Stone/basalt = 1.0 opaque; bronze chime/staff = 0.92; woven wool/linen banner = 0.78 (warm fabric translucency!)
+    float opacity = (ActiveObj < 6u) ? 1.0 : ((ActiveObj == 6u) ? 0.92 : 0.78);
+    return float2(saturate(pin.PosH.z), opacity);
+}
+
 struct MeshPsOut
 {
     float4 Color : SV_Target0;
     float RayDist : SV_Target1;
 };
 
-MeshPsOut MeshPS(MeshPsIn pin)
+MeshPsOut MeshPS(MeshPsIn pin, bool isFrontFace : SV_IsFrontFace)
 {
+    // Top-down sand-ification applies ONLY to static solid models (ActiveObj < 6),
+    // never to the kinetic witnesses (Wind-Chime, Staff & Cloth Banner, ActiveObj >= 6)!
+    float cutDissolve = 10.0;
+    if (ActiveObj < 6u)
+    {
+        cutDissolve = DissolveCutHeight(pin.WorldPos, TransitionParams.x);
+        if (pin.WorldPos.y > cutDissolve)
+            discard;
+    }
+
     float3 N = normalize(pin.WorldNormal);
+    if (!isFrontFace && ActiveObj >= 6u) N = -N;
     float3 V = normalize(CameraPos - pin.WorldPos);
     float3 L = normalize(KeyLightDir);
 
     float3 marbleCol, basaltCol, travCol, sandBright, sandShadow;
     GetPaletteColors(Palette, marbleCol, basaltCol, travCol, sandBright, sandShadow);
 
-    float shadow = SoftSceneShadow(pin.WorldPos + N * 0.012, L, SolidSdf, SandSdfRead);
+    float shadow = EvalSceneShadow(pin.WorldPos, N, L, SandSdfRead);
     float ndl = saturate(dot(N, L));
     float3 H = normalize(L + V);
     float3 rimDir = normalize(float3(-L.x, 0.35, -L.z));
     float rim = pow(1.0 - saturate(dot(N, V)), 3.2) * saturate(dot(N, rimDir) * 0.6 + 0.4);
-    float3 keyCol = float3(1.04, 0.99, 0.93);
-    float3 fillCol = float3(0.14, 0.16, 0.20);
+    float3 keyCol = KeyColorAndArc.xyz;
+    float3 fillCol = lerp(float3(0.14, 0.16, 0.20), float3(0.11, 0.14, 0.22), KeyColorAndArc.w);
 
     // Dynamic Wind-Chime, Staff & Cloth Banner materials (ActiveObj >= 6)
     if (ActiveObj >= 6u)
@@ -1508,33 +1926,68 @@ MeshPsOut MeshPS(MeshPsIn pin)
     float stoneGrain = Noise3(pin.WorldPos * 38.0) * 0.05 + Noise3(pin.WorldPos * 140.0) * 0.025;
     baseAlbedo *= (0.96 + stoneGrain);
 
-    // Check nearby sand SDF & upward concavity for delicate silica micro-dusting in crevices!
+    // Check nearby sand SDF & upward concavity for delicate micro-dusting in crevices (using exact local voxel RGB!)
     float3 uv = saturate(UvFromWorld(pin.WorldPos + N * 0.008));
     float dSand = SandSdfRead.SampleLevel(LinearClamp, uv, 0);
-    float2 sandCell = SandVolRead.SampleLevel(LinearClamp, uv, 0);
-    float2 sandBelow = SandVolRead.SampleLevel(LinearClamp, saturate(UvFromWorld(pin.WorldPos)), 0);
+    float4 sandCell = SandVolRead.SampleLevel(LinearClamp, uv, 0);
+    float4 sandBelow = SandVolRead.SampleLevel(LinearClamp, saturate(UvFromWorld(pin.WorldPos)), 0);
     float hasRealSand = saturate(max(sandCell.x, sandBelow.x) * 8.0);
+    bool isSnowMesh = (RenderExtra.y > 0.5);
+
+    float4 dustPremul = sandCell + sandBelow;
+    float3 dustAlbedo = (dustPremul.x > 1e-4) ? (dustPremul.yzw / dustPremul.x) : sandBright;
 
     float upward = saturate((N.y - 0.18) * 1.6);
     float cavity = saturate((pin.AoCurv.y - 0.46) * 2.4 + (1.0 - pin.AoCurv.x) * 0.45);
     float nearDrift = smoothstep(0.022, -0.004, dSand) * hasRealSand;
     float creviceDust = saturate(nearDrift * 0.82 + upward * cavity * saturate(sandCell.x * 4.5) * 0.72);
 
-    float3 albedo = lerp(baseAlbedo, sandBright * 0.92, creviceDust);
+    // Windward Rime Frost (Snow mode) & Aeolian Sandblast Burnish (Sand mode) on exposed upwind ridges & brows!
+    float windExposure = RenderExtra.w;
+    float intoWind = saturate(dot(-N, WindDir) * 1.15 - 0.08);
+    float uNearMag = length(VelIn.SampleLevel(LinearClamp, saturate(UvFromWorld(pin.WorldPos + N * (VoxelSize * 2.0))), 0).xyz);
+    float windReached = smoothstep(0.25, 1.35, uNearMag);
+    float salientRidge = saturate(1.22 - pin.AoCurv.y * 1.25) * saturate(pin.AoCurv.x * 1.15);
+
+    float rimeFrost = isSnowMesh
+        ? saturate(intoWind * windReached * (0.42 + 0.58 * salientRidge) * windExposure * 1.35 * (0.65 + 0.35 * Noise3(pin.WorldPos * 55.0)))
+        : 0.0;
+    float burnish = (!isSnowMesh)
+        ? saturate(intoWind * windReached * salientRidge * windExposure * 1.20)
+        : 0.0;
+
+    float3 albedo = lerp(baseAlbedo, dustAlbedo, creviceDust);
+    albedo = lerp(albedo, float3(0.89, 0.94, 1.00), rimeFrost * 0.76);
+    albedo *= (1.0 + burnish * 0.07);
     float ao = lerp(0.25, 1.0, pin.AoCurv.x);
 
-    // Subtle marble subsurface wrap vs crisp basalt specular
     float wrap = saturate((dot(N, L) + 0.25) / 1.25);
-    float specPow = (matKind > 0.5 && matKind < 1.5) ? 42.0 : 22.0;
-    float specAmt = (matKind > 0.5 && matKind < 1.5) ? 0.14 : 0.06;
-    float spec = pow(saturate(dot(N, H)), specPow) * specAmt * shadow * (1.0 - creviceDust);
+    float specPow = ((matKind > 0.5 && matKind < 1.5) ? 42.0 : 22.0) * (1.0 + burnish * 0.75);
+    float specAmt = ((matKind > 0.5 && matKind < 1.5) ? 0.14 : 0.06) + burnish * 0.13;
+    float frostSparkle = rimeFrost * smoothstep(0.975, 0.998, Hash31(floor(pin.WorldPos * 340.0))) * pow(saturate(dot(N, H)), 14.0) * 0.75;
+    float spec = (pow(saturate(dot(N, H)), specPow) * specAmt * (1.0 - creviceDust) + frostSparkle) * shadow;
 
     float3 col = albedo * (keyCol * (ndl * 0.78 + wrap * 0.16) * shadow + fillCol * ao)
                + float3(0.22, 0.25, 0.30) * rim * ao * 0.38
                + spec;
 
-    // Optional Reading == 1: Aerodynamic Surface Shear diagnostic tint
-    if (Reading == 1)
+    // Granular crumbling cross-section & rim right along the descending sand-ification plane:
+    // uses the EXACT SAME baseAlbedo as the solid itself, differing only by rough granular sand normals!
+    bool dissolvingNow = (TransitionParams.x < 1.28);
+    float rimBand = dissolvingNow ? smoothstep(cutDissolve - 0.028, cutDissolve - 0.002, pin.WorldPos.y) : 0.0;
+    if (dissolvingNow && (!isFrontFace || rimBand > 0.01))
+    {
+        float3 granN = normalize((!isFrontFace ? float3(0.0, 1.0, 0.0) : N)
+                     + (float3(Noise3(pin.WorldPos * 240.0), Noise3(pin.WorldPos * 240.0 + 13.7), Noise3(pin.WorldPos * 240.0 + 31.1)) - 0.5) * 0.30);
+        float gNdl = saturate(dot(granN, L));
+        float gWrap = saturate((dot(granN, L) + 0.25) / 1.25);
+        float3 crumbleCol = baseAlbedo * (0.95 + 0.10 * Noise3(pin.WorldPos * 210.0))
+                          * (keyCol * (gNdl * 0.78 + gWrap * 0.16) * shadow + fillCol * 0.85);
+        col = !isFrontFace ? crumbleCol : lerp(col, crumbleCol, rimBand * 0.92);
+    }
+
+    // Optional Reading == 2: Aerodynamic Surface Shear diagnostic tint
+    if (Reading == 2u)
     {
         float3 uNear = VelIn.SampleLevel(LinearClamp, saturate(UvFromWorld(pin.WorldPos + N * (VoxelSize * 1.8))), 0).xyz;
         float s = saturate(length(uNear) / max(0.5, WindSpeed * 1.35));
@@ -1664,15 +2117,48 @@ SandRayOut SandRayPS(FsOut pin)
     float3 hitPos = ro + rd * t;
     float3 N = CalcSandNormal(hitPos);
 
-    // Aeolian wind-ripple micro-relief aligned with prevailing wind + fine quartz grain normal perturbation
+    // Sample premultiplied mass-RGB albedo & slide activity!
+    // Because SandVol stores (fill, fill * RGB) and (0,0,0,0) in empty/solid cells, summing trilinear taps
+    // gives the exact mass-weighted RGB with zero color bleed from empty air or solid boundaries!
+    float3 uvIn = saturate(UvFromWorld(hitPos - N * (VoxelSize * 0.55)));
+    float4 sv = SandVolRead.SampleLevel(LinearClamp, uvIn, 0);
+    if (sv.x < 0.025)
+    {
+        float3 dUv = (VoxelSize * 1.25) / (BoxMax - BoxMin);
+        sv += SandVolRead.SampleLevel(LinearClamp, saturate(uvIn + float3( dUv.x, 0, 0)), 0);
+        sv += SandVolRead.SampleLevel(LinearClamp, saturate(uvIn + float3(-dUv.x, 0, 0)), 0);
+        sv += SandVolRead.SampleLevel(LinearClamp, saturate(uvIn + float3(0,  dUv.y, 0)), 0);
+        sv += SandVolRead.SampleLevel(LinearClamp, saturate(uvIn + float3(0, -dUv.y, 0)), 0);
+        sv += SandVolRead.SampleLevel(LinearClamp, saturate(uvIn + float3(0, 0,  dUv.z)), 0);
+        sv += SandVolRead.SampleLevel(LinearClamp, saturate(uvIn + float3(0, 0, -dUv.z)), 0);
+    }
+
+    float slideGlow = saturate(SlideVolRead.SampleLevel(LinearClamp, uvIn, 0));
+    float blurOn = RenderExtra.x;
+    float slideBlur = slideGlow * blurOn;
+
+    // Aeolian wind-ripple micro-relief (suppressed in Snow mode so snowdrifts stay velvety smooth!)
+    bool isSnow = (RenderExtra.y > 0.5);
     float3 rippleAxis = normalize(float3(WeatherExtra.z, 0.0, WeatherExtra.w) + float3(1e-5, 0.0, 0.0));
     float rippleCoord = dot(hitPos, rippleAxis) * 62.0 + Noise3(hitPos * 9.0) * 2.4;
-    float rippleSlope = cos(rippleCoord) * 0.055 * saturate(N.y * 1.2);
+    float rippleSlope = cos(rippleCoord) * (isSnow ? 0.008 : 0.055) * saturate(N.y * 1.2);
+
+    // Downslope fall-line direction for active avalanche motion-streak smoothing
+    float3 downSlope = normalize(float3(0.0, -1.0, 0.0) - N * (-N.y) + float3(1e-5, 0.0, 0.0));
+    float3 grainSamplePos = hitPos * 260.0;
     float3 grainBump = float3(
-        Noise3(hitPos * 260.0) - 0.5,
-        Noise3(hitPos * 260.0 + 17.3) - 0.5,
-        Noise3(hitPos * 260.0 + 41.7) - 0.5) * 0.11;
-    N = normalize(N + rippleAxis * rippleSlope + grainBump);
+        Noise3(grainSamplePos) - 0.5,
+        Noise3(grainSamplePos + 17.3) - 0.5,
+        Noise3(grainSamplePos + 41.7) - 0.5);
+    if (slideBlur > 0.02)
+    {
+        // 3-tap shutter average along the avalanche fall line softens sliding grains into silky flow
+        float3 stepFlow = downSlope * (2.6 * slideBlur);
+        float3 bF = float3(Noise3(grainSamplePos + stepFlow) - 0.5, Noise3(grainSamplePos + stepFlow + 17.3) - 0.5, Noise3(grainSamplePos + stepFlow + 41.7) - 0.5);
+        float3 bB = float3(Noise3(grainSamplePos - stepFlow) - 0.5, Noise3(grainSamplePos - stepFlow + 17.3) - 0.5, Noise3(grainSamplePos - stepFlow + 41.7) - 0.5);
+        grainBump = lerp(grainBump, (bB + grainBump + bF) / 3.0, slideBlur * 0.85);
+    }
+    N = normalize(N + rippleAxis * rippleSlope + grainBump * 0.11);
 
     float3 V = -rd;
     float3 L = normalize(KeyLightDir);
@@ -1680,32 +2166,44 @@ SandRayOut SandRayPS(FsOut pin)
     float3 marbleCol, basaltCol, travCol, sandBright, sandShadow;
     GetPaletteColors(Palette, marbleCol, basaltCol, travCol, sandBright, sandShadow);
 
-    // Check active avalanche shimmer
-    float2 sv = SandVolRead.SampleLevel(LinearClamp, saturate(UvFromWorld(hitPos)), 0);
-    float slideGlow = saturate(sv.y);
+    // Unpremultiply exact voxel RGB albedo (sandified marble == marbleCol, sandified basalt == basaltCol!)
+    float3 albedo = (sv.x > 1e-4) ? (sv.yzw / sv.x) : sandBright;
+    if (Reading == 1u) // Strata reading heightens subtle color differences & sedimentary laminae
+    {
+        float3 meanRef = sandBright;
+        albedo = saturate(meanRef + (albedo - meanRef) * 1.55);
+        albedo *= (1.0 + sin(hitPos.y * 68.0 + dot(albedo, 9.0)) * 0.07 * (1.0 - saturate(N.y * 0.85)));
+    }
+    albedo *= (0.95 + (isSnow ? 0.05 : 0.09) * Noise3(hitPos * 190.0));
+    albedo *= (1.0 + slideGlow * 0.06);
 
-    float shadow = SoftSceneShadow(hitPos + N * 0.015, L, SolidSdf, SandSdfRead);
+    float shadow = EvalSceneShadow(hitPos, N, L, SandSdfRead);
     float ndl = saturate(dot(N, L));
 
-    // Oren-Nayar-inspired rough granular diffuse + crisp windward/leeward slope contrast + quartz micro-glints
-    float wrap = saturate((dot(N, L) + 0.10) / 1.10);
-    float3 albedo = lerp(sandShadow, sandBright, saturate(0.16 + 0.84 * wrap));
-    albedo *= (0.94 + 0.11 * Noise3(hitPos * 190.0));
-    albedo = lerp(albedo, sandBright * 1.12, slideGlow * 0.25);
+    // Unified physical illumination matching MeshPS so sandified solids match their parent solid color identically!
+    float wrap = isSnow ? saturate((dot(N, L) + 0.32) / 1.32) : saturate((dot(N, L) + 0.25) / 1.25);
+    float3 keyCol = KeyColorAndArc.xyz;
+    float3 baseFill = lerp(float3(0.14, 0.16, 0.20), float3(0.11, 0.14, 0.22), KeyColorAndArc.w);
+    float3 fillCol = isSnow ? float3(0.18, 0.24, 0.34) : baseFill;
 
-    // Tiny individual crystal glints when catching key light
     float glintHash = Hash31(floor(hitPos * 380.0));
     float3 H = normalize(L + V);
-    float glint = smoothstep(0.986, 0.999, glintHash) * pow(saturate(dot(N, H)), 16.0) * shadow * 0.65;
+    float glint = smoothstep(isSnow ? 0.980 : 0.987, 0.999, glintHash) * pow(saturate(dot(N, H)), 16.0) * shadow * (isSnow ? 0.75 : 0.45) * (1.0 - 0.72 * slideBlur);
 
-    // Subtle ambient occlusion where sand tucks against stone models
     float dSolidNear = SolidSdf.SampleLevel(LinearClamp, saturate(UvFromWorld(hitPos + N * 0.02)), 0);
-    float contactAo = lerp(0.45, 1.0, saturate(dSolidNear / 0.10));
+    float contactAo = lerp(0.42, 1.0, saturate(dSolidNear / 0.10));
 
-    float3 col = albedo * (float3(1.08, 0.98, 0.88) * ndl * 0.92 * shadow + float3(0.18, 0.19, 0.22) * contactAo)
-               + glint * float3(1.0, 0.95, 0.84);
+    // Subtle sand-trough / concave slip-face self-occlusion where two dunes or slip-faces meet
+    float dSky1 = SandSdfRead.SampleLevel(LinearClamp, saturate(UvFromWorld(hitPos + float3(0.0, 0.036, 0.0))), 0);
+    float dSky2 = SandSdfRead.SampleLevel(LinearClamp, saturate(UvFromWorld(hitPos + N * 0.024 + float3(0.0, 0.022, 0.0))), 0);
+    float troughAo = lerp(0.68, 1.0, saturate((dSky1 + dSky2) * 15.0));
+    float totalAo = contactAo * troughAo;
 
-    if (Reading == 2) // Avalanche & Repose reading: highlight active slip-faces
+    float3 glintTint = isSnow ? float3(0.92, 0.97, 1.05) : lerp(albedo * 1.35, float3(1.0, 0.96, 0.88), 0.5);
+    float3 col = albedo * (keyCol * (ndl * 0.78 + wrap * 0.16) * shadow + fillCol * totalAo)
+               + glint * glintTint;
+
+    if (Reading == 3u) // Avalanche & Repose reading: highlight active slip-faces
     {
         float slopeSin = sqrt(saturate(1.0 - N.y * N.y));
         col = lerp(col * 0.65, float3(0.98, 0.52, 0.16), slideGlow * 0.75 + smoothstep(0.50, 0.66, slopeSin) * 0.25);
@@ -1721,12 +2219,10 @@ SandRayOut SandRayPS(FsOut pin)
 
 // ---------- Airborne Sand Particle Billboards / Motion Streaks ----------
 
-StructuredBuffer<Grain> GrainsSRV : register(t9);
-
 struct GrainPsIn
 {
     float4 PosH : SV_Position;
-    float2 QuadUv : TEXCOORD0;
+    float3 CapsuleCoord : TEXCOORD0; // .xy = local px coords (along, perp), .z = halfStreakPx
     float4 Color : TEXCOORD1;
 };
 
@@ -1740,7 +2236,7 @@ GrainPsIn GrainVS(uint vid : SV_VertexID)
     if (g.Active <= 0.0)
     {
         o.PosH = float4(-10.0, -10.0, 0.0, 1.0);
-        o.QuadUv = 0.0;
+        o.CapsuleCoord = 0.0;
         o.Color = 0.0;
         return o;
     }
@@ -1751,48 +2247,75 @@ GrainPsIn GrainVS(uint vid : SV_VertexID)
     };
     float2 q = quad[corner];
 
-    // Project grain center and velocity-stretched tip for crisp motion-blurred grain streaks
-    float4 cClip = mul(float4(g.Pos, 1.0), ViewProj);
-    float4 tipClip = mul(float4(g.Pos + g.Vel * 0.0085, 1.0), ViewProj);
+    float blurOn = RenderExtra.x;
+    bool isSnow = (RenderExtra.y > 0.5);
+    // Subtle ~1/165s photographic shutter interval when Motion Blur is On; 0 (pinpoint) when Off
+    float shutterDt = (isSnow ? 0.0065 : 0.0056) * blurOn;
 
-    float2 cNdc = cClip.xy / max(1e-4, cClip.w);
-    float2 tNdc = tipClip.xy / max(1e-4, tipClip.w);
+    float4 cClip    = mul(float4(g.Pos, 1.0), ViewProj);
+    float4 tailClip = mul(float4(g.Pos - g.Vel * (0.5 * shutterDt), 1.0), ViewProj);
+    float4 headClip = mul(float4(g.Pos + g.Vel * (0.5 * shutterDt), 1.0), ViewProj);
+
+    float2 tailNdc = tailClip.xy / max(1e-4, tailClip.w);
+    float2 headNdc = headClip.xy / max(1e-4, headClip.w);
     float2 pxSize = 2.0 / Resolution;
 
-    float2 deltaPx = (tNdc - cNdc) / pxSize;
-    float lenPx = length(deltaPx);
-    float2 dirPx = (lenPx > 0.25) ? (deltaPx / lenPx) : float2(1.0, 0.0);
+    float2 deltaPx = (headNdc - tailNdc) / pxSize;
+    float streakPx = min(length(deltaPx), isSnow ? 5.2 : 4.5);
+    float2 dirPx = (streakPx > 0.15) ? normalize(deltaPx) : float2(1.0, 0.0);
     float2 perpPx = float2(-dirPx.y, dirPx.x);
 
-    float halfLen = clamp(lenPx * 0.34 + 0.68, 0.68, 3.1);
-    float halfWid = 0.64;
+    // Snow preserves the fluffy 1.02..1.48 px flake scale; Sand is tighter & crisper (0.76..1.02 px)!
+    float radiusPx = isSnow
+        ? (lerp(1.02, 1.48, g.Seed) + 0.18 * blurOn)
+        : (lerp(0.76, 1.02, g.Seed) + 0.10 * blurOn);
+    float halfStreakPx = 0.5 * streakPx;
+    float halfSpanAlong = halfStreakPx + radiusPx;
 
-    float2 offsetNdc = (dirPx * (q.x * halfLen) + perpPx * (q.y * halfWid)) * pxSize;
+    float2 localPx = float2(q.x * halfSpanAlong, q.y * radiusPx);
+    float2 offsetNdc = (dirPx * localPx.x + perpPx * localPx.y) * pxSize;
 
-    float3 marbleCol, basaltCol, travCol, sandBright, sandShadow;
-    GetPaletteColors(Palette, marbleCol, basaltCol, travCol, sandBright, sandShadow);
-
-    // Fast 2-tap shadow probe (avoids 32-tap raymarch per vertex!)
+    // Full 3-part shadow on every airborne grain:
+    // 1) 1024x1024 light-space PCF shadow from statues, polyhedra, chime & cloth flag
+    // 2) SandSdf leeward dune shadow
+    // 3) 3-D Beer-Lambert volumetric plume shadow from upwind sand clouds
     float3 L = normalize(KeyLightDir);
-    float dL1 = SolidSdf.SampleLevel(LinearClamp, saturate(UvFromWorld(g.Pos + L * 0.12)), 0);
-    float dL2 = SolidSdf.SampleLevel(LinearClamp, saturate(UvFromWorld(g.Pos + L * 0.32)), 0);
-    float shadow = saturate(min(dL1 * 18.0, dL2 * 9.0) * 0.8 + 0.2);
+    float mapSh   = SampleMeshShadowPCF(g.Pos, L, 4);
+    float duneSh  = SampleDuneShadow(g.Pos, L, SandSdfRead, 8, 0.030);
+    float plumeSh = lerp(1.0, SampleAirPlumeTransmittance(g.Pos + L * 0.045), 0.85);
+    float shadow  = min(mapSh, duneSh) * plumeSh;
 
-    float3 grainCol = sandBright * lerp(0.32, 1.08, shadow) * lerp(0.85, 1.15, g.Seed);
-    float baseAlpha = (g.Active > 1.2) ? lerp(0.09, 0.24, g.Seed) : lerp(0.05, 0.14, g.Seed);
-    float alpha = baseAlpha;
+    float3 grainFill = lerp(float3(0.14, 0.16, 0.20), float3(0.11, 0.14, 0.22), KeyColorAndArc.w);
+    float3 grainCol = g.Albedo * (KeyColorAndArc.xyz * 1.10 * shadow + grainFill) * lerp(0.90, 1.12, g.Seed);
+    bool isScoured = (g.Active >= 1.5);
+    float baseAlpha = isSnow
+        ? (isScoured ? lerp(0.18, 0.36, g.Seed) : lerp(0.12, 0.26, g.Seed))
+        : (isScoured ? lerp(0.15, 0.31, g.Seed) : lerp(0.09, 0.20, g.Seed));
+
+    float exposureConserve = (2.0 * radiusPx) / (2.0 * radiusPx + 0.34 * streakPx);
+    float alpha = baseAlpha * exposureConserve;
 
     o.PosH = float4(cClip.xy + offsetNdc * cClip.w, cClip.z, cClip.w);
-    o.QuadUv = q;
+    o.CapsuleCoord = float3(localPx / radiusPx, halfStreakPx / radiusPx);
     o.Color = float4(grainCol, alpha);
     return o;
 }
 
 float4 GrainPS(GrainPsIn pin) : SV_Target0
 {
-    float r2 = dot(pin.QuadUv, pin.QuadUv);
+    // Exact 2-D shutter capsule distance in normalized grain-radius units
+    float halfSeg = pin.CapsuleCoord.z;
+    float dx = max(abs(pin.CapsuleCoord.x) - halfSeg, 0.0);
+    float dy = pin.CapsuleCoord.y;
+    float r2 = dx * dx + dy * dy;
     if (r2 > 1.0) discard;
-    float falloff = (1.0 - r2) * (1.0 - r2);
+
+    float alongNorm = (halfSeg > 0.05) ? saturate((pin.CapsuleCoord.x + halfSeg) / (2.0 * halfSeg)) : 1.0;
+    float shutterTaper = lerp(0.75, 1.0, alongNorm);
+
+    // Snowflakes have a softer feathery edge; Sand grains have a tighter mineral core
+    float innerCore = (RenderExtra.y > 0.5) ? 0.08 : 0.24;
+    float falloff = smoothstep(1.0, innerCore, r2) * shutterTaper;
     return float4(pin.Color.rgb, pin.Color.a * falloff);
 }
 
@@ -1953,10 +2476,59 @@ float4 BoxPS(BoxPsIn pin) : SV_Target0
     return float4(0.18, 0.185, 0.195, alpha);
 }
 
-// ---------- Post-Processing: Subtle Bloom & Filmic Tonemap ----------
+// ---------- Post-Processing: Volumetric Tyndall Dust Shafts, Subtle Bloom & Filmic Tonemap ----------
+
+Texture3D<float2> TyndallAirTex : register(t0);
+Texture3D<float> TyndallSandSdf : register(t1);
+Texture2D<float> TyndallMeshDist : register(t2);
+
+float4 TyndallPS(FsOut pin) : SV_Target0
+{
+    float2 ndc = float2(pin.Uv.x * 2.0 - 1.0, 1.0 - pin.Uv.y * 2.0);
+    float4 pNear = mul(float4(ndc, 0.0, 1.0), InvViewProj);
+    float4 pFar  = mul(float4(ndc, 1.0, 1.0), InvViewProj);
+    float3 ro = pNear.xyz / pNear.w;
+    float3 rd = normalize(pFar.xyz / pFar.w - ro);
+
+    float tEnter, tExit;
+    if (!RayBoxIntersect(ro, rd, BoxMin, BoxMax, tEnter, tExit))
+        return float4(0.0, 0.0, 0.0, 1.0);
+
+    float tMesh = TyndallMeshDist.SampleLevel(LinearClamp, pin.Uv, 0);
+    float tMax = min(tExit, tMesh);
+    if (tMax <= tEnter + 0.01)
+        return float4(0.0, 0.0, 0.0, 1.0);
+
+    const int Steps = 20;
+    float ds = (tMax - tEnter) / float(Steps);
+    float jitter = frac(52.9829189 * frac(dot(pin.PosH.xy + float(FrameIndex & 7u) * 1.7, float2(0.06711056, 0.00583715))));
+
+    float scatterSum = 0.0;
+    [loop] for (int i = 0; i < Steps; i++)
+    {
+        float t = tEnter + (float(i) + jitter) * ds;
+        float3 p = ro + rd * t;
+        float3 uv = saturate(UvFromWorld(p));
+        if (TyndallSandSdf.SampleLevel(LinearClamp, uv, 0) <= 0.0)
+            break;
+        scatterSum += TyndallAirTex.SampleLevel(LinearClamp, uv, 0).y * ds;
+    }
+
+    bool isSnow = (RenderExtra.y > 0.5);
+    float3 L = normalize(KeyLightDir);
+    // Forward/oblique Mie scattering phase through suspended dust & snow motes
+    float cosTheta = dot(rd, -L);
+    float phase = lerp(0.72, 1.48, pow(saturate(cosTheta * 0.5 + 0.5), 2.0));
+
+    float3 mediumTint = isSnow ? float3(0.88, 0.94, 1.04) : float3(1.03, 0.91, 0.74);
+    float strength = (isSnow ? 0.065 : 0.054) * (1.0 + 0.25 * KeyColorAndArc.w);
+    float3 shaftHdr = KeyColorAndArc.xyz * mediumTint * (scatterSum * phase * strength);
+    return float4(shaftHdr, 1.0);
+}
 
 Texture2D<float4> SceneTex : register(t0);
 Texture2D<float4> BloomTex : register(t1);
+Texture2D<float4> TyndallTex : register(t2);
 
 float4 BrightPS(FsOut pin) : SV_Target0
 {
@@ -1996,13 +2568,15 @@ float3 AcesFilm(float3 x)
 
 float4 TonemapPS(FsOut pin) : SV_Target0
 {
-    float3 hdr = SceneTex.Sample(LinearClamp, pin.Uv).rgb;
-    float3 bloom = BloomTex.Sample(LinearClamp, pin.Uv).rgb;
-    float3 col = (hdr + bloom * BloomStrength) * Exposure;
-    float3 ldr = pow(AcesFilm(col), 1.0 / 2.2);
+    float sceneFade = saturate(TransitionParams.z);
+    float3 hdr = SceneTex.Sample(LinearClamp, pin.Uv).rgb * sceneFade;
+    float3 bloom = BloomTex.Sample(LinearClamp, pin.Uv).rgb * sceneFade;
+    float3 tyndall = TyndallTex.Sample(LinearClamp, pin.Uv).rgb * sceneFade;
+    float3 col = (hdr + tyndall + bloom * BloomStrength) * Exposure;
+    float3 ldr = pow(AcesFilm(col), 1.0 / 2.2) * sceneFade;
 
-    // Subtle 8-bit dither so black space stays completely band-free
-    float dither = (Hash31(float3(pin.PosH.xy, float(FrameIndex & 255u))) - 0.5) / 255.0;
+    // Subtle 8-bit dither (scaled by sceneFade so fade=0 is exact #000000 black)
+    float dither = ((Hash31(float3(pin.PosH.xy, float(FrameIndex & 255u))) - 0.5) / 255.0) * sceneFade;
     return float4(saturate(ldr + dither), 1.0);
 }
 ";

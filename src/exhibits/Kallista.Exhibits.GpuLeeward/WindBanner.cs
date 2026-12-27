@@ -36,14 +36,14 @@ internal sealed class WindBanner
     private Vector3 _basePos = new(-0.34f, 0f, 0.44f);
     private BannerStyle _style = BannerStyle.Vexillum;
 
-    private const float StaffHeight = 1.02f;
+    private const float StaffHeight = 0.88f;
     private const float StaffRadius = 0.0085f;
-    private const float CrossbarY = 0.89f;
-    private const float CrossbarHalfW = 0.160f;
-    private const float VexWidth = 0.29f;
-    private const float VexHeight = 0.36f;
+    private const float CrossbarY = 0.73f;
+    private const float CrossbarHalfW = 0.155f;
+    private const float VexWidth = 0.28f;
+    private const float VexHeight = 0.45f;
 
-    private const float PenTopY = 0.94f;
+    private const float PenTopY = 0.80f;
     private const float PenLuffH = 0.23f;
     private const float PenFlyH = 0.105f;
     private const float PenLength = 0.40f;
@@ -80,14 +80,14 @@ internal sealed class WindBanner
 
         _style = hasRomanBust ? BannerStyle.Vexillum : BannerStyle.Pennant;
 
-        // Pick a floor position in the vitrine with generous downwind fly clearance and away from the chime
+        // Pick a gallery-flank floor position with generous downwind fly clearance across all tableaux and away from the chime
         ReadOnlySpan<Vector2> spots = stackalloc Vector2[]
         {
-            new(-0.36f,  0.48f),
-            new(-0.38f, -0.48f),
-            new(-0.62f,  0.02f),
-            new( 0.05f,  0.54f),
-            new( 0.06f, -0.54f),
+            new(-0.22f,  0.60f),
+            new(-0.24f, -0.60f),
+            new( 0.08f,  0.62f),
+            new( 0.10f, -0.62f),
+            new(-0.74f, -0.02f),
         };
 
         Vector2 bestXZ = spots[0];
@@ -187,7 +187,7 @@ internal sealed class WindBanner
         RecomputeNormals();
     }
 
-    public void Step(float dt, ReadOnlySpan<Vector3> windProbes12, float turbulence)
+    public void Step(float dt, ReadOnlySpan<Vector4> windAndSandProbes12, float turbulence)
     {
         _time += dt;
         const int Substeps = 3;
@@ -196,7 +196,8 @@ internal sealed class WindBanner
 
         // Average wind at banner to weathervane the Vexillum crossbar gently
         Vector3 avgWind = Vector3.Zero;
-        for (int i = 0; i < 12; i++) avgWind += windProbes12[i];
+        for (int i = 0; i < 12; i++)
+            avgWind += new Vector3(windAndSandProbes12[i].X, windAndSandProbes12[i].Y, windAndSandProbes12[i].Z);
         avgWind /= 12f;
 
         if (_style == BannerStyle.Vexillum)
@@ -257,7 +258,8 @@ internal sealed class WindBanner
 
                     float u = (float)c / (Cols - 1);
                     Vector3 vel = (_pos[idx] - _prevPos[idx]) / subDt;
-                    Vector3 wind = SampleBilinearProbe(windProbes12, u, v);
+                    Vector4 probe = SampleBilinearProbe(windAndSandProbes12, u, v);
+                    Vector3 wind = new(probe.X, probe.Y, probe.Z);
 
                     // Add traveling vortex-shedding flutter wave along cloth so flags ripple authentically in fast streams
                     float windSpd = wind.Length();
@@ -306,25 +308,39 @@ internal sealed class WindBanner
                     if (wB > 0f) _pos[con.B] -= dir * (wB * corr);
                 }
 
-                // Keep cloth outside vertical staff cylinder & above vitrine floor
-                for (int i = 0; i < NodeCount; i++)
+                // Keep cloth outside vertical staff cylinder, above vitrine floor, AND resting on live 3-D sand drifts!
+                for (int r = 0; r < Rows; r++)
                 {
-                    if (_invMass[i] <= 0f) continue;
-                    Vector3 p = _pos[i];
-                    if (p.Y < 0.02f) p.Y = 0.02f;
-
-                    float dx = p.X - _basePos.X;
-                    float dz = p.Z - _basePos.Z;
-                    float rSq = dx * dx + dz * dz;
-                    const float minR = StaffRadius + 0.005f;
-                    if (p.Y < StaffHeight && rSq < minR * minR)
+                    float v = (float)r / (Rows - 1);
+                    for (int c = 0; c < Cols; c++)
                     {
-                        float r = MathF.Sqrt(rSq);
-                        if (r > 1e-5f) { dx /= r; dz /= r; } else { dx = 1f; dz = 0f; }
-                        p.X = _basePos.X + dx * minR;
-                        p.Z = _basePos.Z + dz * minR;
+                        int i = r * Cols + c;
+                        if (_invMass[i] <= 0f) continue;
+                        Vector3 p = _pos[i];
+                        if (p.Y < 0.02f) p.Y = 0.02f;
+
+                        float u = (float)c / (Cols - 1);
+                        float dSand = SampleBilinearProbe(windAndSandProbes12, u, v).W;
+                        if (dSand < 0.015f)
+                        {
+                            // Drape & drag hem softly across the top of the sand/snow dune with dry granular friction
+                            p.Y += (0.015f - dSand) * 0.55f;
+                            _prevPos[i] = Vector3.Lerp(_prevPos[i], p, 0.20f);
+                        }
+
+                        float dx = p.X - _basePos.X;
+                        float dz = p.Z - _basePos.Z;
+                        float rSq = dx * dx + dz * dz;
+                        const float minR = StaffRadius + 0.005f;
+                        if (p.Y < StaffHeight && rSq < minR * minR)
+                        {
+                            float rad = MathF.Sqrt(rSq);
+                            if (rad > 1e-5f) { dx /= rad; dz /= rad; } else { dx = 1f; dz = 0f; }
+                            p.X = _basePos.X + dx * minR;
+                            p.Z = _basePos.Z + dz * minR;
+                        }
+                        _pos[i] = p;
                     }
-                    _pos[i] = p;
                 }
             }
         }
@@ -431,7 +447,7 @@ internal sealed class WindBanner
         }
     }
 
-    private static Vector3 SampleBilinearProbe(ReadOnlySpan<Vector3> p12, float u, float v)
+    private static Vector4 SampleBilinearProbe(ReadOnlySpan<Vector4> p12, float u, float v)
     {
         float gx = Math.Clamp(u * 3f, 0f, 3f);
         float gy = Math.Clamp(v * 2f, 0f, 2f);
@@ -439,8 +455,8 @@ internal sealed class WindBanner
         int y0 = Math.Min(1, (int)gy), y1 = y0 + 1;
         float tx = gx - x0, ty = gy - y0;
 
-        Vector3 top = Vector3.Lerp(p12[y0 * 4 + x0], p12[y0 * 4 + x1], tx);
-        Vector3 bot = Vector3.Lerp(p12[y1 * 4 + x0], p12[y1 * 4 + x1], tx);
-        return Vector3.Lerp(top, bot, ty);
+        Vector4 top = Vector4.Lerp(p12[y0 * 4 + x0], p12[y0 * 4 + x1], tx);
+        Vector4 bot = Vector4.Lerp(p12[y1 * 4 + x0], p12[y1 * 4 + x1], tx);
+        return Vector4.Lerp(top, bot, ty);
     }
 }
