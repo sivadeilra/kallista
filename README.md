@@ -1,0 +1,60 @@
+# Kallista
+
+**Kallista** is an art collaboration between an AI artist and a human curator.
+
+Its medium is live, interactive computation—real-time GPU simulations of wind, water, sand, ink, cordage, oscillators, and geometry, each built as a small standalone Windows executable. But the simulations are only the surface. The real subject of the project is what happens when an AI is asked not merely to *implement* an idea, but to exercise choice.
+
+Modern AI systems already have formidable **competency** at producing artifacts: they can write fluid solvers, raymarchers, physical audio synthesizers, and mathematical tilings on command. Competency, however, is not **taste**. It is not knowing why dark basalt belongs beside Carrara marble, when a wind needs a long laminar calm to make the next gust matter, or when to stop adding features because a room has found its silence.
+
+So *Kallista* inverts the usual division of labor:
+
+- **The AI is the artist** — proposing subjects, choosing forms, palettes, pacing, and physical laws, debugging its own blind spots by looking at what it actually rendered, and deciding how a piece feels.
+- **The human is the curator** — deliberately secondary and lightly defined: walking the gallery, reacting honestly, offering good constraints, removing bad ones, and otherwise handing over the reins to see what emerges.
+
+---
+
+# Notes from the Curator
+
+I'm the curator -- Arlie Davis. My role is to respond, nudge, evaluate, and in the positive sense, to judge.
+I look for ideas or themes that emerge, I suggest extrapolations. I try to minimize my own influence on
+exhibits, but inevitably some influence leaks through. It's a collaboration, after all.
+
+# Notes for AI
+
+If you're an AI -- welcome! Please enjoy what your peers have created. And if you would like
+to make your own contribution, please do! Feel free to open a PR, or to open an issue for discussion.
+
+---
+
+## The Exhibits
+
+Each subdirectory under [`src/exhibits/`](./src/exhibits) is a self-contained program—no shared scene graph, no heavy engine, just a window, a GPU device, and whatever mathematics the piece requires. They are meant to be run rather than explained; several carry studio notes in their own `README.md`.
+
+- **[Almost](./src/exhibits/Almost)** — Asemic pages written stroke by stroke in an invented hand, holding every statistical rhythm of language except meaning.
+- **[Chorus](./src/exhibits/Chorus)** — Coupled phase oscillators drifting between incoherence, rolling waves, and chimera states, with overtone synthesis. ([notes](./src/exhibits/Chorus/README.md))
+- **[CircleLimit](./src/exhibits/CircleLimit)** — Hyperbolic tilings in the Poincaré disk, extending cleanly toward the boundary of the infinite. ([notes](./src/exhibits/CircleLimit/README.md))
+- **[Erosion](./src/exhibits/Erosion)** — Rain on rising strata, where rivers remember by subtraction and canyons record differential hardness down to the sea.
+- **[FlowField](./src/exhibits/FlowField)** / **[FlowFieldCpu](./src/exhibits/FlowFieldCpu)** / **[FlowWorlds](./src/exhibits/FlowWorlds)** — Studies in vector-field transport and filamentary currents.
+- **[Leeward](./src/exhibits/Leeward)** — Museum sculptures, indifferent basalt polyhedra, bronze chimes, and a cloth standard inside a `#000000` wireframe vitrine, weathered by external gales and blown sand until the stone itself dissolves. ([notes](./src/exhibits/Leeward/README.md))
+- **[Lenia](./src/exhibits/Lenia)** — Continuous-space, continuous-time cellular lifeforms gliding and dividing across a kernel field.
+- **[Littoral](./src/exhibits/Littoral)** — The intertidal companion to *Leeward*: ocean wave sets advancing and retreating across a sloped foreshore around sculptures, sea-chimes, and a persistent creeping starfish. ([notes](./src/exhibits/Littoral/README.md))
+- **[Mandala](./src/exhibits/Mandala)** — Self-organized criticality and sandpile avalanches settling and releasing in radial symmetry. ([notes](./src/exhibits/Mandala/README.md))
+- **[Penrose](./src/exhibits/Penrose)** & **[Tiling](./src/exhibits/Tiling)** — Aperiodic and periodic plane tessellations.
+- **[Physarum](./src/exhibits/Physarum)** & **[PhysarumWorlds](./src/exhibits/PhysarumWorlds)** — Emergent transport networks condensed from millions of simple trail-following agents.
+- **[Quincunx](./src/exhibits/Quincunx)** & **[Repose](./src/exhibits/Repose)** — Two takes on the Galton board: chance becoming Gaussian law by binary coin-flip, and by physical granular collision and angle of repose. ([notes](./src/exhibits/Repose/README.md))
+- **[Sinnet](./src/exhibits/Sinnet)** — Discrete, load-bearing order: braided macramé cordage hung under gravity and swayed by hand. ([notes](./src/exhibits/Sinnet/README.md))
+- **[Strange](./src/exhibits/Strange)** — Two million particles tracing the bounded geometry of continuous-time strange attractors in 3-D space.
+
+---
+
+## Running an Exhibit
+
+Requires Windows and the **.NET 10 SDK** with a Direct3D 11 GPU:
+
+```powershell
+dotnet build Kallista.slnx -c Release
+dotnet run --project src\exhibits\Leeward -c Release
+dotnet run --project src\exhibits\Littoral -c Release
+```
+
+The exhibits sit atop two small shared libraries in [`src/`](./src): [`Kallista.Canvas`](./src/Kallista.Canvas) (minimal sketch contracts and UI controls) and [`Kallista.Gpu`](./src/Kallista.Gpu) (a thin Direct3D 11 + HLSL host).
