@@ -14,6 +14,7 @@
     <Project Path="src/exhibits/Kallista.Exhibits.GpuFlowWorlds/Kallista.Exhibits.GpuFlowWorlds.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuLeeward/Kallista.Exhibits.GpuLeeward.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuLenia/Kallista.Exhibits.GpuLenia.csproj" />
+    <Project Path="src/exhibits/Kallista.Exhibits.GpuLittoral/Kallista.Exhibits.GpuLittoral.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuMandala/Kallista.Exhibits.GpuMandala.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuPenrose/Kallista.Exhibits.GpuPenrose.csproj" />
     <Project Path="src/exhibits/Kallista.Exhibits.GpuPhysarum/Kallista.Exhibits.GpuPhysarum.csproj" />
