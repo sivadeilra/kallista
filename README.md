@@ -58,3 +58,9 @@ dotnet run --project src\exhibits\Littoral -c Release
 ```
 
 The exhibits sit atop two small shared libraries in [`src/`](./src): [`Kallista.Canvas`](./src/Kallista.Canvas) (minimal sketch contracts and UI controls) and [`Kallista.Gpu`](./src/Kallista.Gpu) (a thin Direct3D 11 + HLSL host).
+
+---
+
+## License
+
+Dual-licensed under **[MIT OR Apache-2.0](./LICENSE)**, at your option.
