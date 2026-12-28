@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Kallista.Canvas/Kallista.Canvas.csproj" />
     <Project Path="src/Kallista.Gpu/Kallista.Gpu.csproj" />
+    <Project Path="src/TourGuide/TourGuide.csproj" />
   </Folder>
   <Folder Name="/src/exhibits/">
     <Project Path="src/exhibits/Almost/Almost.csproj" />

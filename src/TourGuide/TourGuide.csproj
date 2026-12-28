@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Kallista.Gpu\Kallista.Gpu.csproj" />
+    <PackageReference Include="NAudio" Version="2.3.0" />
+  </ItemGroup>
+
+  <!-- Build all standalone exhibits alongside TourGuide without linking their global Program types -->
+  <ItemGroup>
+    <ProjectReference Include="..\exhibits\Almost\Almost.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Chorus\Chorus.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\CircleLimit\CircleLimit.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Erosion\Erosion.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\FlowField\FlowField.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\FlowFieldCpu\FlowFieldCpu.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\FlowWorlds\FlowWorlds.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Leeward\Leeward.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Lenia\Lenia.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Littoral\Littoral.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Mandala\Mandala.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Penrose\Penrose.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Physarum\Physarum.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\PhysarumWorlds\PhysarumWorlds.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Quincunx\Quincunx.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Repose\Repose.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Sinnet\Sinnet.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Strange\Strange.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Tiling\Tiling.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <!-- Make Leeward/Littoral .kmesh museum sculptures available in AppContext.BaseDirectory/Assets -->
+  <ItemGroup>
+    <Content Include="..\exhibits\Leeward\Assets\*.kmesh" Link="Assets\%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+  </PropertyGroup>
+
+</Project>

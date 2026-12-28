@@ -47,12 +47,14 @@ Each subdirectory under [`src/exhibits/`](./src/exhibits) is a self-contained pr
 
 ---
 
-## Running an Exhibit
+## Running the Gallery or an Exhibit
 
-Requires Windows and the **.NET 10 SDK** with a Direct3D 11 GPU:
+Requires Windows and the **.NET 10 SDK** with a Direct3D 11 GPU. You can enter the whole collection through the nocturnal **Tour Guide** (with curated thematic walks, auto-walk pacing, and wall placards/studio notes), or run any exhibit directly as a standalone program:
 
 ```powershell
-dotnet build Kallista.slnx -c Release
+dotnet run --project src\TourGuide -c Release
+
+# Or launch any standalone exhibit directly:
 dotnet run --project src\exhibits\Leeward -c Release
 dotnet run --project src\exhibits\Littoral -c Release
 ```
