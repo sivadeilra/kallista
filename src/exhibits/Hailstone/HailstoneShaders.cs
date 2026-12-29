@@ -543,8 +543,8 @@ SparkVSOut NodeDotVS(uint vid : SV_VertexID)
 
     bool isPureDotRose = (BranchDensityScale < 0.02);
     float pxRadius = isRoot
-        ? 4.0
-        : (0.95 + 0.95 * pow(nd.LogMass, 1.5) + 1.45 * saturate(spot)) * lerp(0.80, 1.45, max(IsGenesis, isPureDotRose ? 0.65 : 0.0));
+        ? 3.8
+        : (0.72 + 0.78 * pow(nd.LogMass, 1.7) + 1.15 * saturate(spot)) * lerp(0.78, 1.38, max(IsGenesis, isPureDotRose ? 0.72 : 0.0));
     clip.xy += (q * pxRadius / (Resolution * 0.5)) * clip.w;
 
     float rad2D = length(pv.xy);
@@ -570,15 +570,23 @@ SparkVSOut NodeDotVS(uint vid : SV_VertexID)
 // ============================================================================
 static const float GuideHops[6] = { 4.0, 10.0, 22.0, 45.0, 85.0, 145.0 };
 
-SparkVSOut AccentVS(uint vid : SV_VertexID)
+struct AccentVSOut
 {
-    SparkVSOut o;
+    float4 Pos   : SV_Position;
+    float3 Color : TEXCOORD0;
+    float2 UV    : TEXCOORD1;
+    nointerpolation uint Kind : TEXCOORD2;
+};
+
+AccentVSOut AccentVS(uint vid : SV_VertexID)
+{
+    AccentVSOut o;
     uint item = vid / 6u; // 0 = Root-1 ring, 1 = Arrival Pulse, 2 = Comet Head, 3..8 = Concentric Hop Rings
     uint cid  = vid % 6u;
     float2 q  = BillQuad[cid];
 
-    // Blend ring plane smoothly between XZ horizontal pedestal (3D arbor) and XY vertical plane (Concentric/Dyadic/Altitude)!
-    float3 ringU = normalize(lerp(float3(1, 0, 0), float3(1, 0, 0), PlanarRootMix));
+    // Blend ring plane smoothly between XZ horizontal pedestal (3D arbor) and XY vertical plane (planar forms)
+    float3 ringU = float3(1, 0, 0);
     float3 ringV = normalize(lerp(float3(0, 0, 1), float3(0, 1, 0), PlanarRootMix));
 
     if (item == 0u)
@@ -587,7 +595,8 @@ SparkVSOut AccentVS(uint vid : SV_VertexID)
         float3 wp = RootPos + (ringU * q.x + ringV * q.y) * rad;
         o.Pos = mul(float4(wp, 1.0), ViewProj);
         o.Color = float3(0.94, 0.78, 0.46) * 0.26;
-        o.UV = q * 2.0;
+        o.UV = q;
+        o.Kind = 0u;
     }
     else if (item == 1u)
     {
@@ -596,7 +605,8 @@ SparkVSOut AccentVS(uint vid : SV_VertexID)
         float3 wp = RootPos + (ringU * q.x + ringV * q.y) * rad;
         o.Pos = mul(float4(wp, 1.0), ViewProj);
         o.Color = float3(1.0, 0.82, 0.42) * (0.75 * fade);
-        o.UV = q * 2.0;
+        o.UV = q;
+        o.Kind = 0u;
     }
     else if (item == 2u)
     {
@@ -604,8 +614,9 @@ SparkVSOut AccentVS(uint vid : SV_VertexID)
         float pxSize = 11.5 * CometGlow;
         clip.xy += (q * pxSize / (Resolution * 0.5)) * clip.w;
         o.Pos = clip;
-        o.Color = float3(1.0, 0.88, 0.42) * (2.4 * CometGlow);
+        o.Color = float3(1.0, 0.88, 0.42) * (2.2 * CometGlow);
         o.UV = q;
+        o.Kind = 1u;
     }
     else
     {
@@ -615,46 +626,45 @@ SparkVSOut AccentVS(uint vid : SV_VertexID)
         if (ConcentricGuideWeight <= 0.002 || rad > 0.98)
         {
             o.Pos = float4(0, 0, 0, 0);
-            o.Color = 0; o.UV = 0;
+            o.Color = 0; o.UV = 0; o.Kind = 2u;
             return o;
         }
         float3 wp = float3(q.x * rad, q.y * rad, 0.0);
         o.Pos = mul(float4(wp, 1.0), ViewProj);
         o.Color = float3(0.28, 0.38, 0.56) * (0.14 * ConcentricGuideWeight);
-        o.UV = q * 3.0; // |UV| up to 3 encodes screen-space hairline guide circle!
+        o.UV = q;
+        o.Kind = 2u;
     }
     return o;
 }
 
-float4 AccentPS(SparkVSOut i) : SV_Target
+float4 AccentPS(AccentVSOut i) : SV_Target
 {
     float r = length(i.UV);
+    if (r >= 1.0) discard;
     float fw = max(1e-4, fwidth(r));
+    float edgeFade = smoothstep(1.0, 0.90, r);
 
-    if (abs(i.UV.x) > 2.001 || abs(i.UV.y) > 2.001 || r > 2.001)
+    if (i.Kind == 2u)
     {
         // Concentric hop-distance guide circle: exact 1.1-px hairline via fwidth!
-        float rn = r / 3.0;
-        if (rn > 1.0) discard;
-        float distPx = abs(rn - 0.90) / (fw / 3.0);
-        float w = exp(-0.85 * distPx * distPx);
+        float distPx = abs(r - 0.90) / fw;
+        float w = exp(-0.85 * distPx * distPx) * smoothstep(1.0, 0.94, r);
         return float4(i.Color * w, 1.0);
     }
-    else if (abs(i.UV.x) > 1.001 || abs(i.UV.y) > 1.001 || r > 1.001)
+    else if (i.Kind == 0u)
     {
-        float rn = r * 0.5;
-        if (rn > 1.0) discard;
-        float distPx = abs(rn - 0.86) / (fw * 0.5);
-        float ring = exp(-0.75 * distPx * distPx);
-        float centerDot = exp(-140.0 * rn * rn) * 0.90;
+        float distPx = abs(r - 0.82) / fw;
+        float ring = exp(-0.85 * distPx * distPx) * edgeFade;
+        float centerDot = exp(-90.0 * r * r) * 0.85;
         return float4(min(i.Color * (ring + centerDot), 16.0), 1.0);
     }
     else
     {
-        if (r > 1.0) discard;
-        float core = exp(-8.5 * r * r);
-        float rays = exp(-26.0 * abs(i.UV.x)) * exp(-3.2 * r) + exp(-26.0 * abs(i.UV.y)) * exp(-3.2 * r);
-        return float4(min(i.Color * (core + 0.38 * rays), 16.0), 1.0);
+        float radialWindow = smoothstep(1.0, 0.25, r);
+        float core = exp(-9.5 * r * r);
+        float rays = (exp(-28.0 * abs(i.UV.x)) + exp(-28.0 * abs(i.UV.y))) * exp(-4.0 * r);
+        return float4(min(i.Color * (core + 0.32 * rays) * radialWindow, 16.0), 1.0);
     }
 }
 

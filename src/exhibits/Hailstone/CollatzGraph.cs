@@ -3,11 +3,12 @@ using System.Runtime.InteropServices;
 
 internal enum EmbeddingKind {
     Concentric = 0,
-    Watershed = 1,
-    Cyclone = 2,
-    Altitude = 3,
-    Dyadic = 4,
-    Plume = 5,
+    Electrostatic = 1,
+    Watershed = 2,
+    Cyclone = 3,
+    Altitude = 4,
+    Dyadic = 5,
+    Plume = 6,
 }
 
 /// <summary>
@@ -43,7 +44,7 @@ internal sealed class FeaturedSeedInfo {
 /// upstream tributary flux (drainage mass), and embeds the tree in six isomorphic geometries.
 /// </summary>
 internal sealed class CollatzGraph {
-    public const int EmbeddingCount = 6;
+    public const int EmbeddingCount = 7;
     private const int TargetMaxNodes = 56_000;
     private const int DenseRangeLimit = 22_000;
 
@@ -242,7 +243,10 @@ internal sealed class CollatzGraph {
             });
         }
 
-        return new CollatzGraph(indexByValue, gpuNodes, embeddings, values.ToArray(), steps.ToArray(), featuredList, maxSteps);
+        var result = new CollatzGraph(indexByValue, gpuNodes, embeddings, values.ToArray(), steps.ToArray(), featuredList, maxSteps);
+        Vector3[] posElectrostatic = SpringMassGrower.SolveSettledEmbedding(result, embeddings[(int)EmbeddingKind.Concentric]);
+        embeddings[(int)EmbeddingKind.Electrostatic] = PackWithVisibility(posElectrostatic);
+        return result;
     }
 
     private static Vector4[] PackWithVisibility(Vector3[] src) {

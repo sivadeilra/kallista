@@ -17,12 +17,13 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
     private const int MaxHoloArcs = 28;
     private const int FormAuto = 0;
     private const int FormGenesis = 1;
-    private const int FormHolomorphic = 8;
+    private const int FormHolomorphic = 9;
 
     private static readonly string[] FormNames = {
         "Auto Metamorphosis",
-        "Concentric (Grow)",
-        "Concentric (Full)",
+        "Electrostatic (Grow)",
+        "Electrostatic (Full)",
+        "Concentric Rings",
         "Watershed",
         "Cyclone",
         "Altitude",
@@ -33,6 +34,7 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
 
     private static readonly EmbeddingKind[] AutoCycleOrder = {
         EmbeddingKind.Concentric,
+        EmbeddingKind.Electrostatic,
         EmbeddingKind.Watershed,
         EmbeddingKind.Cyclone,
         EmbeddingKind.Altitude,
@@ -185,7 +187,7 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
     }
 
     private readonly CollatzGraph _graph;
-    private readonly ConcentricGrower _grower;
+    private readonly SpringMassGrower _grower;
     private readonly HailstoneAudio _audio = new();
     private readonly float[] _nodeGlowCpu;
     private readonly Vector4[] _posFromCpu;
@@ -283,7 +285,7 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
 
     public GpuHailstoneSketch() {
         _graph = CollatzGraph.Build();
-        _grower = new ConcentricGrower(_graph);
+        _grower = new SpringMassGrower(_graph);
 
         int count = _graph.Nodes.Length;
         _nodeGlowCpu = new float[count];
@@ -291,7 +293,8 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
         _posToCpu = new Vector4[count];
         _genesisPosCpu = new Vector4[count];
 
-        // Begin Auto Metamorphosis poised on Concentric, ready to lift slowly into Watershed!
+        // Begin Auto Metamorphosis poised on Concentric Rings so the very first slow transition
+        // visibly unclamps the locked rings into the relaxed free-space Electrostatic nebula!
         Array.Copy(_graph.Embeddings[(int)EmbeddingKind.Concentric], _posFromCpu, count);
         Array.Copy(_graph.Embeddings[(int)EmbeddingKind.Concentric], _posToCpu, count);
         _fromKind = EmbeddingKind.Concentric;
@@ -356,13 +359,14 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
     }
 
     private static bool IsPlanarKind(EmbeddingKind kind) {
-        return kind is EmbeddingKind.Concentric or EmbeddingKind.Altitude or EmbeddingKind.Dyadic;
+        return kind is EmbeddingKind.Concentric or EmbeddingKind.Electrostatic or EmbeddingKind.Altitude or EmbeddingKind.Dyadic;
     }
 
     private static float DotWeightForKind(EmbeddingKind kind) {
         return kind switch {
             EmbeddingKind.Concentric => 1.35f,
-            EmbeddingKind.Dyadic => 9.50f, // Luminous stained-glass rose petals from molten gold heart to cobalt-cyan rim!
+            EmbeddingKind.Electrostatic => 4.80f, // Starry jewel-like integer masses across the river-delta filaments!
+            EmbeddingKind.Dyadic => 9.50f,
             EmbeddingKind.Altitude => 0.85f,
             _ => 0.22f,
         };
@@ -371,6 +375,7 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
     private static float BranchDensityForKind(EmbeddingKind kind) {
         return kind switch {
             EmbeddingKind.Concentric => 0.11f,
+            EmbeddingKind.Electrostatic => 0.058f,
             EmbeddingKind.Dyadic => 0.0f,
             EmbeddingKind.Altitude => 0.10f,
             _ => 1.00f,
@@ -380,6 +385,7 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
     private static float SparkDensityForKind(EmbeddingKind kind) {
         return kind switch {
             EmbeddingKind.Concentric => 0.14f,
+            EmbeddingKind.Electrostatic => 0.05f,
             EmbeddingKind.Dyadic => 0.0f,
             EmbeddingKind.Altitude => 0.22f,
             _ => 1.00f,
@@ -388,7 +394,7 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
 
     private static float GuideWeightForKind(EmbeddingKind kind) {
         return kind switch {
-            EmbeddingKind.Concentric => 0.36f,
+            EmbeddingKind.Concentric => 0.36f, // Only Concentric Rings displays hop-ring guides; Electrostatic is free-space!
             _ => 0.0f,
         };
     }
@@ -419,18 +425,18 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
             Array.Clear(_genesisPosCpu);
             Array.Clear(_nodeGlowCpu);
             _grower.Reset();
-            _fromKind = EmbeddingKind.Concentric;
-            _toKind = EmbeddingKind.Concentric;
+            _fromKind = EmbeddingKind.Electrostatic;
+            _toKind = EmbeddingKind.Electrostatic;
             _morphProgress = 0f;
             return;
         }
 
-        // If transitioning out of Concentric (Grow), seed _posFromCpu from the live grown dots!
+        // If transitioning out of Electrostatic (Grow), seed _posFromCpu from the live grown dots!
         if (prevForm == FormGenesis) {
             Array.Copy(_genesisPosCpu, _posFromCpu, _genesisPosCpu.Length);
             Array.Copy(_genesisPosCpu, _posToCpu, _genesisPosCpu.Length);
-            _fromKind = EmbeddingKind.Concentric;
-            _toKind = EmbeddingKind.Concentric;
+            _fromKind = EmbeddingKind.Electrostatic;
+            _toKind = EmbeddingKind.Electrostatic;
             _morphProgress = 1f;
         }
 
@@ -446,12 +452,13 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
         }
 
         EmbeddingKind chosen = _formIndex switch {
-            2 => EmbeddingKind.Concentric,
-            3 => EmbeddingKind.Watershed,
-            4 => EmbeddingKind.Cyclone,
-            5 => EmbeddingKind.Altitude,
-            6 => EmbeddingKind.Dyadic,
-            7 => EmbeddingKind.Plume,
+            2 => EmbeddingKind.Electrostatic,
+            3 => EmbeddingKind.Concentric,
+            4 => EmbeddingKind.Watershed,
+            5 => EmbeddingKind.Cyclone,
+            6 => EmbeddingKind.Altitude,
+            7 => EmbeddingKind.Dyadic,
+            8 => EmbeddingKind.Plume,
             _ => EmbeddingKind.Watershed,
         };
         BeginMorphTo(chosen);
@@ -1175,20 +1182,21 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
         float holoScale = (1.52f / MathF.Max(0.20f, _zoom)) * MathF.Max(1.0f, 1.55f / MathF.Max(0.8f, aspect));
 
         float dotProm = _formIndex == FormGenesis
-            ? 1.65f
+            ? 1.55f
             : (DotWeightForKind(_fromKind) + (DotWeightForKind(_toKind) - DotWeightForKind(_fromKind)) * morphAlpha);
+        float gFrom = GuideWeightForKind(_fromKind);
+        float gTo = GuideWeightForKind(_toKind);
         float rawGuide = _formIndex == FormGenesis
-            ? 0.22f
-            : (GuideWeightForKind(_fromKind) + (GuideWeightForKind(_toKind) - GuideWeightForKind(_fromKind)) * morphAlpha);
-        // Vanish flat concentric ring guides completely once lifted into 3-D!
-        float guideWeight = _formIndex == FormGenesis ? rawGuide : rawGuide * MathF.Pow(planarMix, 6.0f);
+            ? 0.0f
+            : MathF.Pow(MathF.Max(0f, gFrom + (gTo - gFrom) * morphAlpha) / 0.36f, 2.2f) * 0.36f;
+        float guideWeight = rawGuide * MathF.Pow(planarMix, 6.0f);
         float branchScale = _formIndex == FormGenesis
-            ? 0.78f
+            ? 0.54f
             : (BranchDensityForKind(_fromKind) + (BranchDensityForKind(_toKind) - BranchDensityForKind(_fromKind)) * morphAlpha);
         float sparkScale = _formIndex == FormGenesis
             ? 0.08f
             : (SparkDensityForKind(_fromKind) + (SparkDensityForKind(_toKind) - SparkDensityForKind(_fromKind)) * morphAlpha);
-        float ringScale = _formIndex == FormGenesis ? MathF.Max(8f, _grower.CurrentRingScale / 0.68f) : _graph.MaxStoppingTime;
+        float ringScale = _graph.MaxStoppingTime;
 
         var cbData = new HailParams {
             ViewProj = viewProj,

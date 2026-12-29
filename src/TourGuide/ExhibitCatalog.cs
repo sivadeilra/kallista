@@ -91,7 +91,7 @@ internal static class ExhibitCatalog
             SigilKind.HailstoneArbor,
             new SKColor(226, 178, 102),
             "Fifty-six thousand integer nodes and 327,680 live sparks spend most of their life slowly morphing across six exact embeddings: concentric hop-distance rings repelling electrostatically around 1, a 3-D torsion watershed, a logarithmic cyclone, a sawtooth altitude cloud, a 2-adic binary rose, and an abyssal plume—plus Chamberland's holomorphic Fatou sea.",
-            "Try Concentric (Grow) to watch the universe bud outward from the single dot 1 with live electrostatic repulsion, or let Auto Metamorphosis glide slowly between forms over 22-second transitions.",
+            "Try Electrostatic (Grow) to watch free-space springs and charges bud outward from the single pinned point 1, or watch Auto Metamorphosis unclamp Concentric Rings into relaxed spring equilibrium.",
             "Adjust Morph (2s–45s) · Drag to orbit · Click any branch to pluck its integer trajectory."),
 
         ["Almost"] = new(

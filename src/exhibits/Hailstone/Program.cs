@@ -49,32 +49,24 @@ static class Program {
             try {
                 phase++;
                 if (phase == 1) {
-                    formOpt.OnSelected(1); // Concentric (Grow)
-                    sketch.FastForwardGenesisForCapture(11.5f); // Show multi-branch 360-deg electrostatic opening!
+                    formOpt.OnSelected(1); // Electrostatic (Grow) — t = 4s
+                    sketch.FastForwardGenesisForCapture(4.0f);
                 } else if (phase == 3) {
-                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_genesis_grow.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_04s.png"));
                 } else if (phase == 4) {
-                    formOpt.OnSelected(2); // Concentric (Full)
-                    sketch.SnapMorph();
+                    sketch.FastForwardGenesisForCapture(5.0f); // t = 9s (side filaments budding off main sequence!)
                 } else if (phase == 6) {
-                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_concentric_full.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_09s.png"));
                 } else if (phase == 7) {
-                    formOpt.OnSelected(3); // Morph Concentric -> Watershed, capture at 50% midpoint!
-                    sketch.SetMorphMidpointForCapture(0.50f, 0.18f, 0.14f);
+                    sketch.FastForwardGenesisForCapture(9.0f); // t = 18s (multi-generation branches repelling!)
                 } else if (phase == 9) {
-                    sketch.SetMorphMidpointForCapture(0.50f, 0.18f, 0.14f);
-                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_tween_mid.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_18s.png"));
                 } else if (phase == 10) {
-                    formOpt.OnSelected(5); // Altitude
+                    formOpt.OnSelected(2); // Electrostatic (Full)
                     sketch.SnapMorph();
                 } else if (phase == 12) {
-                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_altitude.png"));
-                } else if (phase == 13) {
-                    formOpt.OnSelected(6); // Dyadic
-                    sketch.SnapMorph();
-                } else if (phase == 15) {
-                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_dyadic.png"));
-                } else if (phase == 17) {
+                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_electrostatic_full.png"));
+                } else if (phase == 14) {
                     File.AppendAllText(log, "  capture complete OK\n");
                     timer.Stop();
                     form.Close();
