@@ -3,6 +3,7 @@
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -57,8 +58,29 @@ def name_is_rejected(name):
     return "/" in name or "\\" in name or ".." in name
 
 
+def strip_toml_comments(text):
+    lines = []
+    for line in text.splitlines():
+        in_quote = None
+        out = []
+        for ch in line:
+            if in_quote is None and ch in ("'", '"'):
+                in_quote = ch
+                out.append(ch)
+            elif in_quote == ch:
+                in_quote = None
+                out.append(ch)
+            elif in_quote is None and ch == "#":
+                break
+            else:
+                out.append(ch)
+        lines.append("".join(out))
+    return "\n".join(lines)
+
+
 def parse_workspace_members(text):
-    match = re.search(r"(?m)^members\s*=\s*\[(.*?)\]", text, re.S)
+    clean = strip_toml_comments(text)
+    match = re.search(r"(?m)^members\s*=\s*\[(.*?)\]", clean, re.S)
     if not match:
         return []
     found = re.findall(r"""["']([^"']+)["']""", match.group(1))
@@ -72,7 +94,8 @@ def parse_workspace_members(text):
 
 
 def parse_package_name(text):
-    match = re.search(r"""(?m)^name\s*=\s*["']([^"']+)["']""", text)
+    clean = strip_toml_comments(text)
+    match = re.search(r"""(?m)^name\s*=\s*["']([^"']+)["']""", clean)
     if not match:
         return None
     return match.group(1)
@@ -294,15 +317,19 @@ def run_argv(exhibit, args):
 def command_result(argv):
     # No timeout: a build or a live exhibit runs until the process exits.
     # stdin is closed so the child cannot read the MCP stream.
-    completed = subprocess.run(
-        argv,
-        cwd=ROOT,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    executable = shutil.which(argv[0]) or argv[0]
+    try:
+        completed = subprocess.run(
+            [executable, *argv[1:]],
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise ToolError(f"could not execute {argv[0]!r}: {exc}") from exc
     payload = {
         "argv": argv,
         "exit_code": completed.returncode,

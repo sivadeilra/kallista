@@ -17,7 +17,7 @@ args = ["mcp/kallista/server.py"]
 enabled = true
 ```
 
-Any MCP client that launches a stdio server can use the same command: `python3 mcp/kallista/server.py`. An absolute path to `server.py` also works if the client is not started from the repo root.
+Any MCP client that launches a stdio server can use the same command: `python3 mcp/kallista/server.py` (or `python mcp/kallista/server.py` on Windows, where `python3` may point to the Microsoft Store stub). An absolute path to `server.py` also works if the client is not started from the repo root.
 
 C# exhibits still need Windows, the .NET 10 SDK, and a Direct3D 11 GPU. The Chelys crates are a separate Rust workspace and use wgpu. This server does not add a timeout or a kill switch. A build or a run blocks that tool call until the process exits.
 
@@ -25,7 +25,7 @@ C# exhibits still need Windows, the .NET 10 SDK, and a Direct3D 11 GPU. The Chel
 
 The exhibit list is read from the repo. It is not hardcoded.
 
-C# exhibits are `<Project Path="...">` entries in `Kallista.slnx` whose path is under `src/exhibits/`. The exhibit name is that directory name (`Almost`, `Leeward`, and the rest). `src/Kallista.Canvas` and `src/Kallista.Gpu` are libraries and are skipped. Graphics is `d3d11` when the exhibit project file references `Kallista.Gpu`, otherwise `winforms`. `readme` is true only when `src/exhibits/<Name>/README.md` exists.
+C# exhibits are `<Project Path="...">` entries in `Kallista.slnx` whose path is under `src/exhibits/`. The exhibit name is that directory name (`Almost`, `Hailstone`, `Leeward`, and the rest). Projects outside `src/exhibits/` (such as `src/Kallista.Canvas`, `src/Kallista.Gpu`, and `src/TourGuide`) are skipped. Graphics is `d3d11` when the exhibit project file references `Kallista.Gpu`, otherwise `winforms`. `readme` is true only when `src/exhibits/<Name>/README.md` exists.
 
 Rust exhibits are members of `chelys/Cargo.toml` that contain `src/main.rs`. `chelys/core` has no `src/main.rs` and is not an exhibit. The name is the `name = "..."` package field (shaped `chelys-...`). The project path is the member directory, such as `chelys/tonegen`. Graphics is `wgpu` when that member's `Cargo.toml` mentions wgpu, otherwise `none`. Rust crates have no README; notes come from the leading `//!` lines of `src/main.rs`.
 
