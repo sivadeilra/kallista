@@ -14,6 +14,7 @@
     <ProjectReference Include="..\exhibits\FlowField\FlowField.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\exhibits\FlowFieldCpu\FlowFieldCpu.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\exhibits\FlowWorlds\FlowWorlds.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\exhibits\Hailstone\Hailstone.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\exhibits\Leeward\Leeward.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\exhibits\Lenia\Lenia.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\exhibits\Littoral\Littoral.csproj" ReferenceOutputAssembly="false" />

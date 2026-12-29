@@ -21,6 +21,7 @@ internal enum SigilKind
     GaltonBell,
     EndlessShaft,
     MacrameKnot,
+    HailstoneArbor,
     StrangeAttractor,
     GenericGem,
 }
@@ -82,6 +83,16 @@ internal static class ExhibitCatalog
             "The intertidal companion to Leeward. Ocean wave sets roll in from the seaward border, shoal up an erodible foreshore around sculptures and basalt polyhedra, leave darkened glossy rims on stone and sand, and draw back out to sea. At king tide the monuments subside into wet sand bars—while a five-armed coral starfish keeps creeping unhurriedly across every tableau.",
             "Follow the starfish along the foreground swash line: it flattens gently when a fast bore washes over it, glistens wet on retreat, and never resets between scenes.",
             "Drag to orbit · Try Aegean Marble or Volcanic Shore palettes, or trigger King-Tide Now."),
+
+        ["Hailstone"] = new(
+            "Hailstone",
+            "What climbs on three falls home on two.",
+            "Collatz 3n+1 metamorphosis · electrostatic rings · 3:2 fifths",
+            SigilKind.HailstoneArbor,
+            new SKColor(226, 178, 102),
+            "Fifty-six thousand integer nodes and 327,680 live sparks spend most of their life slowly morphing across six exact embeddings: concentric hop-distance rings repelling electrostatically around 1, a 3-D torsion watershed, a logarithmic cyclone, a sawtooth altitude cloud, a 2-adic binary rose, and an abyssal plume—plus Chamberland's holomorphic Fatou sea.",
+            "Try Concentric (Grow) to watch the universe bud outward from the single dot 1 with live electrostatic repulsion, or let Auto Metamorphosis glide slowly between forms over 22-second transitions.",
+            "Adjust Morph (2s–45s) · Drag to orbit · Click any branch to pluck its integer trajectory."),
 
         ["Almost"] = new(
             "Almost",
@@ -324,7 +335,7 @@ internal static class ExhibitCatalog
         // while keeping every room easy to scan!
         string[] preferredOrder =
         {
-            "Leeward", "Littoral", "Almost", "Sinnet", "Erosion", "Repose", "Quincunx",
+            "Leeward", "Littoral", "Hailstone", "Almost", "Sinnet", "Erosion", "Repose", "Quincunx",
             "Chorus", "CircleLimit", "Mandala", "Lenia", "Strange",
             "Physarum", "PhysarumWorlds", "Penrose", "Tiling", "FlowWorlds", "FlowField", "FlowFieldCpu"
         };
@@ -381,10 +392,10 @@ internal static class ExhibitCatalog
             new()
             {
                 Id = "geometry-and-chaos",
-                Title = "V · Chaos & Impossible Symmetry",
-                Epigraph = "Bounded attractors and non-repeating floors.",
-                Description = "Two million embers tracing strange attractors in 3-D space, braided curl-noise currents, golden-ratio Penrose kites, and the crystallographic symmetries of the plane.",
-                ExhibitIds = Filter("Strange", "FlowWorlds", "Penrose", "Tiling"),
+                Title = "V · Chaos, Number & Symmetry",
+                Epigraph = "Hailstone watersheds, strange attractors & impossible floors.",
+                Description = "From the towering 3n+1 Collatz watershed and its holomorphic complex plane to two million embers on strange attractors, golden-ratio Penrose kites, and Euclidean symmetries.",
+                ExhibitIds = Filter("Hailstone", "Strange", "Penrose", "Tiling"),
             },
             new()
             {
@@ -601,6 +612,32 @@ internal static class ExhibitCatalog
                     cord.CubicTo(cx - s * rad * 0.55f, cy - rad * 0.20f, cx + s * rad * 0.55f, cy + rad * 0.20f, cx + s * rad * 0.22f, cy + rad * 0.82f);
                     c.DrawPath(cord, stroke);
                 }
+                break;
+            }
+
+            case SigilKind.HailstoneArbor:
+            {
+                // Root pedestal ring at 1 + asymmetrical branching Collatz lightning arbor
+                c.DrawOval(new SKRect(cx - rad * 0.42f, cy + rad * 0.68f, cx + rad * 0.42f, cy + rad * 0.86f), faint);
+                using var trunk = new SKPath();
+                trunk.MoveTo(cx, cy + rad * 0.76f);
+                trunk.CubicTo(cx - rad * 0.06f, cy + rad * 0.25f, cx + rad * 0.16f, cy - rad * 0.18f, cx + rad * 0.58f, cy - rad * 0.76f);
+                c.DrawPath(trunk, stroke);
+
+                using var west = new SKPath();
+                west.MoveTo(cx + rad * 0.02f, cy + rad * 0.18f);
+                west.CubicTo(cx - rad * 0.34f, cy - rad * 0.06f, cx - rad * 0.52f, cy - rad * 0.38f, cx - rad * 0.64f, cy - rad * 0.72f);
+                c.DrawPath(west, stroke);
+
+                using var mid = new SKPath();
+                mid.MoveTo(cx - rad * 0.32f, cy - rad * 0.18f);
+                mid.QuadTo(cx - rad * 0.10f, cy - rad * 0.52f, cx - rad * 0.04f, cy - rad * 0.84f);
+                c.DrawPath(mid, faint);
+
+                using var eastTwig = new SKPath();
+                eastTwig.MoveTo(cx + rad * 0.24f, cy - rad * 0.28f);
+                eastTwig.QuadTo(cx + rad * 0.62f, cy - rad * 0.22f, cx + rad * 0.80f, cy - rad * 0.44f);
+                c.DrawPath(eastTwig, faint);
                 break;
             }
 
