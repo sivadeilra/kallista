@@ -97,13 +97,13 @@ internal static class ExhibitCatalog
 
         ["SoapBubble"] = new(
             "Soap Bubble",
-            "Prime ribs, composite films, and Plateau's law.",
-            "Prime-power chains · Young–Laplace thin films · just-intonation chords",
+            "Prime bisection, thin-film domes, and popping coalescence.",
+            "Analytical Apollonius soap domes · recursive bisection · Minnaert pop & just-intonation chords",
             SigilKind.SoapFoam,
             new SKColor(156, 214, 232),
-            "The arithmetic dual of Hailstone: where 3n+1 forms a cycle-free drainage tree, prime factorization weaves a cellular soap froth. Each unique prime sprouts a logarithmic chain of ringed vertebrae from 1, repelling radially across 360°, while every composite integer with two or more distinct prime factors inflates a translucent, iridescent soap membrane across its terminal prime powers.",
-            "Watch 6, 10, and 15 close the first three-sided cell around 1, then watch 30 = 2·3·5 drop a free 120° Plateau junction right into its center while sounding a pure 4:5:6 triad.",
-            "Drag to tilt into a 3-D vaulted glass dome · Click any spoke or bubble to pluck its prime chord · Compare Plateau Cells and Pairwise Catenaries."),
+            "Composite integers trace boundaries across logarithmic prime-power chains, recursively bisecting existing soap chambers into disjoint bubbles that relax into 120° Plateau contact along curved Apollonius septa. As aged films thin and pop, adjacent bubbles unite in a high-energy capillary slosh—or burst into mist—keeping the cluster airy and alive.",
+            "Watch a shared internal wall pop into Culick mist droplets as two chambers snap into a wobbling oval and settle into one larger bubble, or switch Scaffold to Prime Scaffold to reveal the radiating prime chains.",
+            "Click any shared wall to unite two bubbles (or an outer dome to burst it) · Drag to orbit in 3-D · Adjust Pop Rate."),
 
         ["Almost"] = new(
             "Almost",

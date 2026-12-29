@@ -50,6 +50,19 @@ internal sealed class SoapBubbleSynth : ISampleProvider {
         public double Gain;
     }
 
+    private struct PopVoice {
+        public bool Active;
+        public float PanL;
+        public float PanR;
+        public double Phase;
+        public double Freq;
+        public double TargetFreq;
+        public double FreqGlide;
+        public double Env;
+        public double DecayMul;
+        public double Gain;
+    }
+
     private const int QueueMask = 63;
     private readonly ChordEvent[] _queue = new ChordEvent[QueueMask + 1];
     private volatile int _writeHead;
@@ -57,6 +70,12 @@ internal sealed class SoapBubbleSynth : ISampleProvider {
 
     private readonly GlassVoice[] _voices = new GlassVoice[32];
     private int _nextVoice;
+
+    private readonly PopVoice[] _popVoices = new PopVoice[8];
+    private int _nextPopVoice;
+    private volatile int _popWriteHead;
+    private volatile int _popReadHead;
+    private readonly (float pan, float scale)[] _popQueue = new (float pan, float scale)[16];
 
     // Quiet iridescent harmonic bed: C2 (1:1), G2 (3:2), E3 (5:4), Bb3 (7:4)
     private static readonly double[] BedFreqs = {
@@ -117,6 +136,37 @@ internal sealed class SoapBubbleSynth : ISampleProvider {
 
     public void NotifyFrameRendered() {
         Volatile.Write(ref _lastRenderTick, Environment.TickCount64);
+    }
+
+    public void TriggerPop(float pan, float areaScale = 1.0f) {
+        int next = (_popWriteHead + 1) & 15;
+        if (next == _popReadHead) {
+            return;
+        }
+        _popQueue[next] = (Math.Clamp(pan, -0.8f, 0.8f), Math.Clamp(areaScale, 0.4f, 2.2f));
+        _popWriteHead = next;
+    }
+
+    private void SpawnPopVoice(float pan, float areaScale) {
+        double angle = (pan + 1.0) * (Math.PI * 0.25);
+        float panL = (float)Math.Cos(angle);
+        float panR = (float)Math.Sin(angle);
+
+        // Minnaert soap-bubble pop: fast upward Helmholtz cavity chirp + soft water-droplet blip!
+        ref PopVoice p = ref _popVoices[_nextPopVoice];
+        _nextPopVoice = (_nextPopVoice + 1) % _popVoices.Length;
+
+        double sizePitch = 1.0 / Math.Sqrt(Math.Max(0.35, areaScale));
+        p.Active = true;
+        p.PanL = panL;
+        p.PanR = panR;
+        p.Phase = 0.0;
+        p.Freq = Math.Clamp(420.0 * sizePitch, 220.0, 900.0);
+        p.TargetFreq = Math.Clamp(1680.0 * sizePitch, 880.0, 3100.0);
+        p.FreqGlide = Math.Exp(-1.0 / (SampleRate * 0.011));
+        p.Env = 1.0;
+        p.DecayMul = Math.Exp(-1.0 / (SampleRate * 0.032));
+        p.Gain = 0.095;
     }
 
     public void TriggerComposite(ReadOnlySpan<PrimePowerFactor> factors, float pan, float velocity = 1.0f) {
@@ -222,6 +272,15 @@ internal sealed class SoapBubbleSynth : ISampleProvider {
             }
         }
 
+        while (_popReadHead != _popWriteHead) {
+            int next = (_popReadHead + 1) & 15;
+            (float pan, float scale) pev = _popQueue[next];
+            _popReadHead = next;
+            if (!isPaused && volTarget > 0.001) {
+                SpawnPopVoice(pev.pan, pev.scale);
+            }
+        }
+
         const double twoPi = Math.PI * 2.0;
 
         for (int f = 0; f < frames; f++) {
@@ -297,6 +356,27 @@ internal sealed class SoapBubbleSynth : ISampleProvider {
                 double sample = s * v.Gain * v.Env * v.AttackEnv;
                 voiceL += sample * v.PanL;
                 voiceR += sample * v.PanR;
+            }
+
+            // 2b. Crisp Minnaert bubble-pop transients
+            for (int i = 0; i < _popVoices.Length; i++) {
+                ref PopVoice pv = ref _popVoices[i];
+                if (!pv.Active) {
+                    continue;
+                }
+                pv.Env *= pv.DecayMul;
+                if (pv.Env < 0.0004) {
+                    pv.Active = false;
+                    continue;
+                }
+                pv.Freq = pv.TargetFreq + (pv.Freq - pv.TargetFreq) * pv.FreqGlide;
+                pv.Phase += pv.Freq / SampleRate;
+                if (pv.Phase >= 1.0) {
+                    pv.Phase -= 1.0;
+                }
+                double popSample = Math.Sin(twoPi * pv.Phase) * pv.Gain * pv.Env;
+                voiceL += popSample * pv.PanL;
+                voiceR += popSample * pv.PanR;
             }
 
             float dryL = (float)(bedL + voiceL);

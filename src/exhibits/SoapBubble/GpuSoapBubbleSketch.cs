@@ -17,21 +17,22 @@ using Silk.NET.DXGI;
 /// the v_F chains radially repulse each other to fill 2-D and vaulted 3-D space.
 /// </summary>
 public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch, IPointerSketch {
-    private const int MoteCount = 49_152;
+    private const int MoteCount = 32_768;
     private const int ThreadGroupSize = 256;
-    private const uint RopeSubdivs = 48;
+    private const uint RopeSubdivs = 36;
 
     private static readonly string[] FormNames = {
-        "Live Genesis (1 -> 540)",
-        "Sparse Cells (N = 120)",
-        "Rose Window (N = 360)",
-        "Dense Lattice (N = 840)",
+        "Live Foam (Grow + Pop)",
+        "Pure Bisection (No Pop)",
+        "Sparse Cluster (N = 54)",
+        "Rose Window (N = 120)",
         "Vaulted Dome (3D)",
     };
 
-    private static readonly string[] TopologyNames = {
-        "Plateau Cells (120°)",
-        "Pairwise Catenaries",
+    private static readonly string[] ScaffoldNames = {
+        "Pure Soap",
+        "Whisper Spokes",
+        "Prime Scaffold",
     };
 
     private static readonly string[] PaletteNames = {
@@ -44,10 +45,11 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
     public string Title => "Kallista · Soap Bubble";
 
     private int _formIndex;
-    private int _topologyIndex;
+    private int _scaffoldIndex;
     private int _paletteIndex;
     private float _growthSpeed = 1.00f;
-    private float _inflation = 0.65f;
+    private float _popRate = 1.00f;
+    private float _inflation = 0.78f;
     private float _chainRepulsion = 1.00f;
     private float _filmLuminance = 1.00f;
     private float _zoom = 1.00f;
@@ -61,10 +63,10 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
             OnSelected = SetFormIndex,
         },
         new SketchOption {
-            Name = "Topology",
-            Choices = TopologyNames,
+            Name = "Scaffold",
+            Choices = ScaffoldNames,
             DefaultIndex = 0,
-            OnSelected = SetTopologyIndex,
+            OnSelected = i => _scaffoldIndex = Math.Clamp(i, 0, ScaffoldNames.Length - 1),
         },
         new SketchOption {
             Name = "Palette",
@@ -84,10 +86,18 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
             OnChanged = v => _growthSpeed = (float)v,
         },
         new SketchSlider {
+            Name = "Pop Rate",
+            Min = 0.00,
+            Max = 2.50,
+            Default = 1.00,
+            Format = "0.00x",
+            OnChanged = v => _popRate = (float)v,
+        },
+        new SketchSlider {
             Name = "Inflate",
-            Min = 0.15,
-            Max = 1.50,
-            Default = 0.65,
+            Min = 0.20,
+            Max = 1.60,
+            Default = 0.78,
             Format = "0.00",
             OnChanged = v => _inflation = (float)v,
         },
@@ -131,42 +141,37 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
     [StructLayout(LayoutKind.Sequential)]
     private struct SoapParams {
         public Matrix4x4 ViewProj;
+        public Matrix4x4 InvViewProj;
+        public Vector3 CamEye;
+        public uint ActiveBubbles;
         public Vector2 Resolution;
         public float Time;
         public float Dt;
-        public Vector3 CamRight;
         public uint ActiveRopes;
-        public Vector3 CamUp;
-        public uint MoteCount;
         public uint Palette;
         public float FilmLuminance;
         public float Exposure;
         public float BloomStrength;
-        public float SanctuaryRadius;
         public float ShimmerSpeed;
-        public float CamDist;
-        public float DomeWeight;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MoteGpu {
-        public uint RopeIdx;
-        public float U;
-        public float Speed;
-        public float Seed;
+        public Vector2 Pad;
     }
 
     private readonly PrimeFoamGraph _graph;
-    private readonly PrimeFoamSolver _solver;
+    private readonly PlanarSoapFoam _foam;
     private readonly SoapBubbleAudioEngine _audio = new();
 
+    private readonly BubbleGpu[] _bubblesCpu;
     private readonly RopePointGpu[] _ropePointsCpu;
     private readonly RopeMetaGpu[] _ropeMetaCpu;
     private readonly SpokeSegGpu[] _spokeSegsCpu;
     private readonly FoamNodeGpu[] _nodesCpu;
+    private readonly DropletGpu[] _dropletsCpu;
 
+    private int _activeBubbles;
+    private int _activeRopes;
     private int _activeSpokeSegs;
     private int _activeNodes;
+    private int _activeDroplets;
     private double _elapsedTime;
     private bool _paused;
 
@@ -189,24 +194,24 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
     private ComPtr<ID3D11Device> _device;
     private ComPtr<ID3D11DeviceContext> _context;
 
-    private ComPtr<ID3D11ComputeShader> _moteCs;
-    private ComPtr<ID3D11VertexShader> _membraneVs;
-    private ComPtr<ID3D11PixelShader> _membranePs;
+    private ComPtr<ID3D11VertexShader> _fullscreenVs;
+    private ComPtr<ID3D11PixelShader> _clusterPs;
     private ComPtr<ID3D11VertexShader> _ropeVs;
     private ComPtr<ID3D11PixelShader> _ropePs;
     private ComPtr<ID3D11VertexShader> _spokeVs;
     private ComPtr<ID3D11PixelShader> _spokePs;
     private ComPtr<ID3D11VertexShader> _nodeVs;
     private ComPtr<ID3D11PixelShader> _nodePs;
-    private ComPtr<ID3D11VertexShader> _moteVs;
-    private ComPtr<ID3D11PixelShader> _motePs;
-    private ComPtr<ID3D11VertexShader> _fullscreenVs;
+    private ComPtr<ID3D11VertexShader> _dropletVs;
+    private ComPtr<ID3D11PixelShader> _dropletPs;
     private ComPtr<ID3D11PixelShader> _brightPs;
     private ComPtr<ID3D11PixelShader> _blurHPs;
     private ComPtr<ID3D11PixelShader> _blurVPs;
     private ComPtr<ID3D11PixelShader> _tonemapPs;
 
     private ComPtr<ID3D11Buffer> _cb;
+    private ComPtr<ID3D11Buffer> _bubbleBuf;
+    private ComPtr<ID3D11ShaderResourceView> _bubbleSrv;
     private ComPtr<ID3D11Buffer> _ropePointBuf;
     private ComPtr<ID3D11ShaderResourceView> _ropePointSrv;
     private ComPtr<ID3D11Buffer> _ropeMetaBuf;
@@ -215,9 +220,8 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
     private ComPtr<ID3D11ShaderResourceView> _spokeSrv;
     private ComPtr<ID3D11Buffer> _nodeBuf;
     private ComPtr<ID3D11ShaderResourceView> _nodeSrv;
-    private ComPtr<ID3D11Buffer> _moteBuf;
-    private ComPtr<ID3D11UnorderedAccessView> _moteUav;
-    private ComPtr<ID3D11ShaderResourceView> _moteSrv;
+    private ComPtr<ID3D11Buffer> _dropletBuf;
+    private ComPtr<ID3D11ShaderResourceView> _dropletSrv;
 
     private ComPtr<ID3D11BlendState> _additiveBlend;
     private ComPtr<ID3D11BlendState> _premulBlend;
@@ -238,83 +242,76 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
 
     public GpuSoapBubbleSketch() {
         _graph = PrimeFoamGraph.Build();
-        _solver = new PrimeFoamSolver(_graph);
+        _foam = new PlanarSoapFoam(_graph);
 
-        _ropePointsCpu = new RopePointGpu[PrimeFoamSolver.MaxRopes * PrimeFoamSolver.PointsPerRope];
-        _ropeMetaCpu = new RopeMetaGpu[PrimeFoamSolver.MaxRopes];
+        _bubblesCpu = new BubbleGpu[PlanarSoapFoam.MaxBubbles];
+        _ropePointsCpu = new RopePointGpu[PlanarSoapFoam.MaxTransientArcs * PlanarSoapFoam.PointsPerRope];
+        _ropeMetaCpu = new RopeMetaGpu[PlanarSoapFoam.MaxTransientArcs];
         _spokeSegsCpu = new SpokeSegGpu[_graph.SpokeVertices.Length + 8];
-        _nodesCpu = new FoamNodeGpu[_graph.SpokeVertices.Length + PrimeFoamSolver.MaxJunctions + 8];
+        _nodesCpu = new FoamNodeGpu[_graph.SpokeVertices.Length + 8];
+        _dropletsCpu = new DropletGpu[PlanarSoapFoam.MaxDroplets];
 
-        // Start Live Genesis seeded through N = 15 so the opening frame already shows the first
-        // glowing 3-cell around Origin (6 = 2*3, 10 = 2*5, 12 = 2^2*3, 14 = 2*7, 15 = 3*5)
-        // and immediately continues growing live!
-        _solver.Reset(FoamTopology.PlateauJunctions, targetMaxN: 540);
-        FastForwardGenesisForCapture(3.2f);
+        _foam.Reset(targetMaxN: 800);
+        FastForwardForCapture(6.0f);
     }
 
-    internal int CurrentN => _solver.CurrentN;
-    internal int ActiveRopeCount => _solver.ActiveRopeCount;
-    internal int ActiveSpokeCount => _solver.ActiveSpokeCount;
+    internal int CurrentN => _foam.CurrentN;
+    internal int ActiveCellCount => _foam.ActiveCellCount;
+    internal int ActiveFilmCount => _foam.ActiveFilmCount;
+    internal int ActiveSpokeCount => _foam.ActiveSpokeCount;
+    internal int PopCount => _foam.PopCount;
 
-    internal void FastForwardGenesisForCapture(float seconds) {
+    internal void FastForwardForCapture(float seconds, bool enablePop = true) {
         const float step = 1f / 50f;
         int ticks = (int)MathF.Ceiling(seconds / step);
-        float dome = ComputeDomeWeight();
+        float effPop = !enablePop ? 0f : (_formIndex == 1 ? 0f : _popRate);
+        bool grow = _formIndex is 0 or 1;
         for (int i = 0; i < ticks; i++) {
-            _solver.Step(step, _growthSpeed, _inflation, _chainRepulsion, dome, autoGrow: _formIndex == 0, audio: null);
+            _foam.Step(step, _growthSpeed, effPop, _inflation, _chainRepulsion, autoGrow: grow, audio: null);
         }
     }
 
-    private FoamTopology CurrentTopology => _topologyIndex == 0
-        ? FoamTopology.PlateauJunctions
-        : FoamTopology.PairwiseRopes;
+    internal void TriggerPopForCapture() {
+        _foam.TriggerShowcasePopForCapture();
+    }
 
     private void SetFormIndex(int index) {
         _formIndex = Math.Clamp(index, 0, FormNames.Length - 1);
         ReconfigureMode();
     }
 
-    private void SetTopologyIndex(int index) {
-        _topologyIndex = Math.Clamp(index, 0, TopologyNames.Length - 1);
-        ReconfigureMode();
-    }
-
     private void ReconfigureMode() {
-        FoamTopology topo = CurrentTopology;
         switch (_formIndex) {
-            case 0: // Live Genesis (1 -> 540)
+            case 0: // Live Foam (Grow + Pop)
                 _targetYaw = 0f;
                 _targetPitch = 0f;
-                _solver.Reset(topo, targetMaxN: 540);
+                _foam.Reset(targetMaxN: 800);
                 break;
 
-            case 1: // Sparse Cells (N = 120)
+            case 1: // Pure Bisection (No Pop)
                 _targetYaw = 0f;
                 _targetPitch = 0f;
-                _solver.BuildSettled(topo, targetN: 120, _inflation, _chainRepulsion);
+                _foam.Reset(targetMaxN: 120);
                 break;
 
-            case 2: // Rose Window (N = 360)
+            case 2: // Sparse Cluster (N = 54)
                 _targetYaw = 0f;
                 _targetPitch = 0f;
-                _solver.BuildSettled(topo, targetN: 360, _inflation, _chainRepulsion);
+                _foam.BuildSettled(targetN: 54, _inflation, _chainRepulsion, maxDesiredCells: 11);
                 break;
 
-            case 3: // Dense Lattice (N = 840)
+            case 3: // Rose Window (N = 120)
                 _targetYaw = 0f;
                 _targetPitch = 0f;
-                _solver.BuildSettled(topo, targetN: 840, _inflation, _chainRepulsion);
+                _foam.BuildSettled(targetN: 120, _inflation, _chainRepulsion, maxDesiredCells: 19);
                 break;
 
             case 4: // Vaulted Dome (3D)
                 _targetYaw = 0.48f;
-                _targetPitch = 0.98f;
+                _targetPitch = 0.94f;
                 _camYaw = 0.48f;
-                _camPitch = 0.98f;
-                _solver.BuildSettled(topo, targetN: 360, _inflation, _chainRepulsion);
-                for (int i = 0; i < 8; i++) {
-                    _solver.Step(1f / 60f, _growthSpeed, _inflation, _chainRepulsion, domeWeight: 1.0f, autoGrow: false, audio: null);
-                }
+                _camPitch = 0.94f;
+                _foam.BuildSettled(targetN: 96, _inflation, _chainRepulsion, maxDesiredCells: 14);
                 break;
         }
     }
@@ -342,35 +339,31 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
 
     private void CompileShaders(GpuContext ctx) {
         string src = SoapBubbleShaders.Source;
-        byte[] mCs = ctx.Compile(src, "MoteSimCS", "cs_5_0", "SoapBubble");
-        byte[] memVs = ctx.Compile(src, "MembraneVS", "vs_5_0", "SoapBubble");
-        byte[] memPs = ctx.Compile(src, "MembranePS", "ps_5_0", "SoapBubble");
+        byte[] fVs = ctx.Compile(src, "FullscreenVS", "vs_5_0", "SoapBubble");
+        byte[] clPs = ctx.Compile(src, "SoapClusterPS", "ps_5_0", "SoapBubble");
         byte[] rVs = ctx.Compile(src, "RopeVS", "vs_5_0", "SoapBubble");
         byte[] rPs = ctx.Compile(src, "RopePS", "ps_5_0", "SoapBubble");
         byte[] sVs = ctx.Compile(src, "SpokeVS", "vs_5_0", "SoapBubble");
         byte[] sPs = ctx.Compile(src, "SpokePS", "ps_5_0", "SoapBubble");
         byte[] nVs = ctx.Compile(src, "NodeVS", "vs_5_0", "SoapBubble");
         byte[] nPs = ctx.Compile(src, "NodePS", "ps_5_0", "SoapBubble");
-        byte[] mvVs = ctx.Compile(src, "MoteVS", "vs_5_0", "SoapBubble");
-        byte[] mvPs = ctx.Compile(src, "MotePS", "ps_5_0", "SoapBubble");
-        byte[] fVs = ctx.Compile(src, "FullscreenVS", "vs_5_0", "SoapBubble");
+        byte[] drVs = ctx.Compile(src, "DropletVS", "vs_5_0", "SoapBubble");
+        byte[] drPs = ctx.Compile(src, "DropletPS", "ps_5_0", "SoapBubble");
         byte[] brPs = ctx.Compile(src, "BrightPS", "ps_5_0", "SoapBubble");
         byte[] bhPs = ctx.Compile(src, "BlurHPS", "ps_5_0", "SoapBubble");
         byte[] bvPs = ctx.Compile(src, "BlurVPS", "ps_5_0", "SoapBubble");
         byte[] tmPs = ctx.Compile(src, "TonemapPS", "ps_5_0", "SoapBubble");
 
-        fixed (byte* p = mCs) SilkMarshal.ThrowHResult(_device.CreateComputeShader(p, (nuint)mCs.Length, (ID3D11ClassLinkage*)null, _moteCs.GetAddressOf()));
-        fixed (byte* p = memVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)memVs.Length, (ID3D11ClassLinkage*)null, _membraneVs.GetAddressOf()));
-        fixed (byte* p = memPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)memPs.Length, (ID3D11ClassLinkage*)null, _membranePs.GetAddressOf()));
+        fixed (byte* p = fVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)fVs.Length, (ID3D11ClassLinkage*)null, _fullscreenVs.GetAddressOf()));
+        fixed (byte* p = clPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)clPs.Length, (ID3D11ClassLinkage*)null, _clusterPs.GetAddressOf()));
         fixed (byte* p = rVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)rVs.Length, (ID3D11ClassLinkage*)null, _ropeVs.GetAddressOf()));
         fixed (byte* p = rPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)rPs.Length, (ID3D11ClassLinkage*)null, _ropePs.GetAddressOf()));
         fixed (byte* p = sVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)sVs.Length, (ID3D11ClassLinkage*)null, _spokeVs.GetAddressOf()));
         fixed (byte* p = sPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)sPs.Length, (ID3D11ClassLinkage*)null, _spokePs.GetAddressOf()));
         fixed (byte* p = nVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)nVs.Length, (ID3D11ClassLinkage*)null, _nodeVs.GetAddressOf()));
         fixed (byte* p = nPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)nPs.Length, (ID3D11ClassLinkage*)null, _nodePs.GetAddressOf()));
-        fixed (byte* p = mvVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)mvVs.Length, (ID3D11ClassLinkage*)null, _moteVs.GetAddressOf()));
-        fixed (byte* p = mvPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)mvPs.Length, (ID3D11ClassLinkage*)null, _motePs.GetAddressOf()));
-        fixed (byte* p = fVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)fVs.Length, (ID3D11ClassLinkage*)null, _fullscreenVs.GetAddressOf()));
+        fixed (byte* p = drVs) SilkMarshal.ThrowHResult(_device.CreateVertexShader(p, (nuint)drVs.Length, (ID3D11ClassLinkage*)null, _dropletVs.GetAddressOf()));
+        fixed (byte* p = drPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)drPs.Length, (ID3D11ClassLinkage*)null, _dropletPs.GetAddressOf()));
         fixed (byte* p = brPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)brPs.Length, (ID3D11ClassLinkage*)null, _brightPs.GetAddressOf()));
         fixed (byte* p = bhPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)bhPs.Length, (ID3D11ClassLinkage*)null, _blurHPs.GetAddressOf()));
         fixed (byte* p = bvPs) SilkMarshal.ThrowHResult(_device.CreatePixelShader(p, (nuint)bvPs.Length, (ID3D11ClassLinkage*)null, _blurVPs.GetAddressOf()));
@@ -386,66 +379,12 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         };
         SilkMarshal.ThrowHResult(_device.CreateBuffer(in cbDesc, (SubresourceData*)null, _cb.GetAddressOf()));
 
+        CreateDynamicStructuredBuffer<BubbleGpu>(_bubblesCpu.Length, out _bubbleBuf, out _bubbleSrv);
         CreateDynamicStructuredBuffer<RopePointGpu>(_ropePointsCpu.Length, out _ropePointBuf, out _ropePointSrv);
         CreateDynamicStructuredBuffer<RopeMetaGpu>(_ropeMetaCpu.Length, out _ropeMetaBuf, out _ropeMetaSrv);
         CreateDynamicStructuredBuffer<SpokeSegGpu>(_spokeSegsCpu.Length, out _spokeBuf, out _spokeSrv);
         CreateDynamicStructuredBuffer<FoamNodeGpu>(_nodesCpu.Length, out _nodeBuf, out _nodeSrv);
-
-        // GPU-resident mote buffer (UAV + SRV)
-        MoteGpu[] initMotes = new MoteGpu[MoteCount];
-        uint rng = 0x51f15eed;
-        for (int i = 0; i < MoteCount; i++) {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            float u = (rng & 0xffff) / 65536f;
-            float s = ((rng >> 16) & 0x7fff) / 32768f;
-            float dir = (i & 1) == 0 ? 1f : -1f;
-            initMotes[i] = new MoteGpu {
-                RopeIdx = (uint)(i % 64),
-                U = u,
-                Speed = dir * (0.08f + 0.16f * s),
-                Seed = s,
-            };
-        }
-
-        BufferDesc mDesc = new() {
-            ByteWidth = (uint)(MoteCount * sizeof(MoteGpu)),
-            Usage = Usage.Default,
-            BindFlags = (uint)(BindFlag.ShaderResource | BindFlag.UnorderedAccess),
-            MiscFlags = (uint)ResourceMiscFlag.BufferStructured,
-            StructureByteStride = (uint)sizeof(MoteGpu),
-        };
-        fixed (MoteGpu* p = initMotes) {
-            SubresourceData init = new() {
-                PSysMem = p,
-            };
-            SilkMarshal.ThrowHResult(_device.CreateBuffer(in mDesc, in init, _moteBuf.GetAddressOf()));
-        }
-
-        ShaderResourceViewDesc srvDesc = new() {
-            Format = Format.FormatUnknown,
-            ViewDimension = D3DSrvDimension.D3DSrvDimensionBuffer,
-            Anonymous = new ShaderResourceViewDescUnion {
-                Buffer = new BufferSrv {
-                    FirstElement = 0,
-                    NumElements = MoteCount,
-                },
-            },
-        };
-        SilkMarshal.ThrowHResult(_device.CreateShaderResourceView((ID3D11Resource*)_moteBuf.Handle, in srvDesc, _moteSrv.GetAddressOf()));
-
-        UnorderedAccessViewDesc uavDesc = new() {
-            Format = Format.FormatUnknown,
-            ViewDimension = UavDimension.Buffer,
-            Anonymous = new UnorderedAccessViewDescUnion {
-                Buffer = new BufferUav {
-                    FirstElement = 0,
-                    NumElements = MoteCount,
-                },
-            },
-        };
-        SilkMarshal.ThrowHResult(_device.CreateUnorderedAccessView((ID3D11Resource*)_moteBuf.Handle, in uavDesc, _moteUav.GetAddressOf()));
+        CreateDynamicStructuredBuffer<DropletGpu>(_dropletsCpu.Length, out _dropletBuf, out _dropletSrv);
     }
 
     private void CreateDynamicStructuredBuffer<T>(
@@ -590,32 +529,48 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
                 _camPitch += (_targetPitch - _camPitch) * ease;
             }
 
-            float dome = ComputeDomeWeight();
-            _solver.Step(
+            float effPop = _formIndex == 1 ? 0f : (_formIndex == 0 ? _popRate : _popRate * 0.35f);
+            bool autoGrow = _formIndex is 0 or 1;
+            _foam.Step(
                 fdt,
                 _growthSpeed,
+                effPop,
                 _inflation,
                 _chainRepulsion,
-                dome,
-                autoGrow: _formIndex == 0,
+                autoGrow: autoGrow,
                 audio: _audio.Synth);
 
-            float energy = Math.Clamp(_solver.ActiveRopeCount / 360.0f, 0.15f, 1.0f);
+            float energy = Math.Clamp(_foam.ActiveCellCount / 22.0f, 0.15f, 1.0f);
             _audio.Synth.SetFoamEnergy(energy);
             _audio.Synth.NotifyFrameRendered();
         }
 
-        _solver.PackGpuBuffers(
+        float domeW = ComputeDomeWeight();
+        float scaffoldAlpha = _scaffoldIndex switch {
+            1 => 0.42f,
+            2 => 1.00f,
+            _ => 0.00f,
+        };
+        _foam.PackGpuBuffers(
+            scaffoldAlpha,
+            _bubblesCpu,
+            out _activeBubbles,
             _ropePointsCpu,
             _ropeMetaCpu,
+            out _activeRopes,
             _spokeSegsCpu,
             out _activeSpokeSegs,
             _nodesCpu,
-            out _activeNodes);
+            out _activeNodes,
+            _dropletsCpu,
+            out _activeDroplets);
 
-        int activeRopes = _solver.ActiveRopeCount;
+        if (_activeBubbles > 0) {
+            UploadDynamicBuffer(_bubbleBuf, _bubblesCpu.AsSpan(0, _activeBubbles));
+        }
+        int activeRopes = _activeRopes;
         if (activeRopes > 0) {
-            UploadDynamicBuffer(_ropePointBuf, _ropePointsCpu.AsSpan(0, activeRopes * PrimeFoamSolver.PointsPerRope));
+            UploadDynamicBuffer(_ropePointBuf, _ropePointsCpu.AsSpan(0, activeRopes * PlanarSoapFoam.PointsPerRope));
             UploadDynamicBuffer(_ropeMetaBuf, _ropeMetaCpu.AsSpan(0, activeRopes));
         }
         if (_activeSpokeSegs > 0) {
@@ -624,13 +579,15 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         if (_activeNodes > 0) {
             UploadDynamicBuffer(_nodeBuf, _nodesCpu.AsSpan(0, _activeNodes));
         }
+        if (_activeDroplets > 0) {
+            UploadDynamicBuffer(_dropletBuf, _dropletsCpu.AsSpan(0, _activeDroplets));
+        }
 
-        // Camera matrix: smooth perspective allowing both crisp overhead 2D foam & 3D vaulted dome orbit!
         int w = Math.Max(1, ctx.Width);
         int h = Math.Max(1, ctx.Height);
         float aspect = w / (float)h;
-        float fovY = 0.62f;
-        float viewR = _solver.SmoothedViewRadius / Math.Max(0.25f, _zoom);
+        float fovY = 0.58f;
+        float viewR = _foam.SmoothedViewRadius / Math.Max(0.25f, _zoom);
         float camDist = viewR / MathF.Tan(fovY * 0.5f);
 
         float cosP = MathF.Cos(_camPitch);
@@ -638,13 +595,11 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         float cosY = MathF.Cos(_camYaw);
         float sinY = MathF.Sin(_camYaw);
 
-        // Pitch = 0 looks straight down +Z onto the XY plane; increasing pitch tilts toward the horizon!
         Vector3 eye = new Vector3(
             sinY * sinP * camDist,
             -cosY * sinP * camDist,
             cosP * camDist);
-        float domeW = ComputeDomeWeight();
-        Vector3 target = new Vector3(0f, 0f, domeW * 1.45f);
+        Vector3 target = new Vector3(0f, 0f, domeW * 0.65f);
         Vector3 upGuess = new Vector3(sinY * cosP, cosY * cosP, sinP);
         if (upGuess.LengthSquared() < 1e-4f) {
             upGuess = Vector3.UnitY;
@@ -656,52 +611,30 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         Matrix4x4 proj = Matrix4x4.CreatePerspectiveFieldOfView(fovY, aspect, 0.25f, MathF.Max(250f, camDist * 4f));
         Matrix4x4 viewProj = view * proj;
         _lastViewProj = viewProj;
-
-        Vector3 forward = Vector3.Normalize(target - eye);
-        Vector3 camRight = Vector3.Normalize(Vector3.Cross(forward, upGuess));
-        Vector3 camUp = Vector3.Cross(camRight, forward);
+        Matrix4x4.Invert(viewProj, out Matrix4x4 invViewProj);
 
         SoapParams cbData = new() {
             ViewProj = viewProj,
+            InvViewProj = invViewProj,
+            CamEye = eye,
+            ActiveBubbles = (uint)_activeBubbles,
             Resolution = new Vector2(w, h),
             Time = (float)_elapsedTime,
             Dt = _paused ? 0f : fdt,
-            CamRight = camRight,
             ActiveRopes = (uint)activeRopes,
-            CamUp = camUp,
-            MoteCount = MoteCount,
             Palette = (uint)_paletteIndex,
             FilmLuminance = _filmLuminance,
-            Exposure = 1.14f,
-            BloomStrength = 0.36f,
-            SanctuaryRadius = 1.45f,
+            Exposure = 1.10f,
+            BloomStrength = 0.09f,
             ShimmerSpeed = _paused ? 0f : 1.0f,
-            CamDist = camDist,
-            DomeWeight = domeW,
+            Pad = Vector2.Zero,
         };
         UploadConstantBuffer(in cbData);
 
         ID3D11Buffer* cbPtr = _cb.Handle;
-        _context.CSSetConstantBuffers(0, 1, &cbPtr);
         _context.VSSetConstantBuffers(0, 1, &cbPtr);
         _context.PSSetConstantBuffers(0, 1, &cbPtr);
 
-        // 1. Update drifting soap-film shimmer motes on GPU
-        if (!_paused && activeRopes > 0) {
-            ID3D11ShaderResourceView* nullSrv = null;
-            _context.VSSetShaderResources(4, 1, &nullSrv);
-
-            ID3D11UnorderedAccessView* uav = _moteUav.Handle;
-            uint initCounts = 0;
-            _context.CSSetShader(_moteCs.Handle, (ID3D11ClassInstance**)null, 0);
-            _context.CSSetUnorderedAccessViews(0, 1, &uav, &initCounts);
-            _context.Dispatch((MoteCount + ThreadGroupSize - 1) / ThreadGroupSize, 1, 1);
-
-            ID3D11UnorderedAccessView* nullUav = null;
-            _context.CSSetUnorderedAccessViews(0, 1, &nullUav, &initCounts);
-        }
-
-        // 2. Render HDR scene onto #000000
         float* black = stackalloc float[4] { 0f, 0f, 0f, 0f };
         _context.ClearRenderTargetView(_hdrRtv.Handle, black);
 
@@ -713,62 +646,63 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         _context.RSSetState(_rasterNoCull.Handle);
 
         float* blendFactor = stackalloc float[4] { 1f, 1f, 1f, 1f };
-        _context.OMSetBlendState(_additiveBlend.Handle, blendFactor, 0xffffffff);
         _context.IASetPrimitiveTopology(D3DPrimitiveTopology.D3DPrimitiveTopologyTrianglelist);
 
-        ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[5] {
+        ID3D11ShaderResourceView** srvs = stackalloc ID3D11ShaderResourceView*[6] {
+            _bubbleSrv.Handle,
             _ropePointSrv.Handle,
             _ropeMetaSrv.Handle,
             _spokeSrv.Handle,
             _nodeSrv.Handle,
-            _moteSrv.Handle,
+            _dropletSrv.Handle,
         };
-        _context.VSSetShaderResources(0, 5, srvs);
+        _context.VSSetShaderResources(0, 6, srvs);
+        _context.PSSetShaderResources(0, 6, srvs);
 
-        // 2a. Translucent Fresnel thin-film soap lunettes (additive iridescence)
-        if (activeRopes > 0) {
-            _context.VSSetShader(_membraneVs.Handle, (ID3D11ClassInstance**)null, 0);
-            _context.PSSetShader(_membranePs.Handle, (ID3D11ClassInstance**)null, 0);
-            _context.Draw((uint)activeRopes * RopeSubdivs * 6u, 0);
-        }
-
-        // 2b. Crisp catenary soap-film rims
-        if (activeRopes > 0) {
-            _context.VSSetShader(_ropeVs.Handle, (ID3D11ClassInstance**)null, 0);
-            _context.PSSetShader(_ropePs.Handle, (ID3D11ClassInstance**)null, 0);
-            _context.Draw((uint)activeRopes * RopeSubdivs * 6u, 0);
-        }
-
-        // 2c. Drifting interference motes
-        if (activeRopes > 0) {
-            _context.VSSetShader(_moteVs.Handle, (ID3D11ClassInstance**)null, 0);
-            _context.PSSetShader(_motePs.Handle, (ID3D11ClassInstance**)null, 0);
-            _context.Draw(MoteCount * 6u, 0);
-        }
-
-        // 2d. Structural prime-power chains & ringed vertebrae (premultiplied-alpha velvet collar)
-        _context.OMSetBlendState(_premulBlend.Handle, blendFactor, 0xffffffff);
-
+        // 1. Optional prime-power coordinate scaffold on basal z = 0 plane
+        _context.OMSetBlendState(_additiveBlend.Handle, blendFactor, 0xffffffff);
         if (_activeSpokeSegs > 0) {
             _context.VSSetShader(_spokeVs.Handle, (ID3D11ClassInstance**)null, 0);
             _context.PSSetShader(_spokePs.Handle, (ID3D11ClassInstance**)null, 0);
             _context.Draw((uint)(_activeSpokeSegs * 6), 0);
         }
-
         if (_activeNodes > 0) {
             _context.VSSetShader(_nodeVs.Handle, (ID3D11ClassInstance**)null, 0);
             _context.PSSetShader(_nodePs.Handle, (ID3D11ClassInstance**)null, 0);
             _context.Draw((uint)(_activeNodes * 6), 0);
         }
 
-        ID3D11ShaderResourceView** nullSrvs = stackalloc ID3D11ShaderResourceView*[5] {
+        // 2. Analytical 3-D Plateau Soap-Bubble Cluster (outer spherical domes + curved Apollonius septa!)
+        if (_activeBubbles > 0) {
+            _context.OMSetBlendState(_premulBlend.Handle, blendFactor, 0xffffffff);
+            _context.VSSetShader(_fullscreenVs.Handle, (ID3D11ClassInstance**)null, 0);
+            _context.PSSetShader(_clusterPs.Handle, (ID3D11ClassInstance**)null, 0);
+            _context.Draw(3, 0);
+        }
+
+        // 3. Transient bisection filaments, unzipping rupture seams & Culick spray droplets
+        _context.OMSetBlendState(_additiveBlend.Handle, blendFactor, 0xffffffff);
+        if (activeRopes > 0) {
+            _context.VSSetShader(_ropeVs.Handle, (ID3D11ClassInstance**)null, 0);
+            _context.PSSetShader(_ropePs.Handle, (ID3D11ClassInstance**)null, 0);
+            _context.Draw((uint)activeRopes * RopeSubdivs * 6u, 0);
+        }
+        if (_activeDroplets > 0) {
+            _context.VSSetShader(_dropletVs.Handle, (ID3D11ClassInstance**)null, 0);
+            _context.PSSetShader(_dropletPs.Handle, (ID3D11ClassInstance**)null, 0);
+            _context.Draw((uint)(_activeDroplets * 6), 0);
+        }
+
+        ID3D11ShaderResourceView** nullSrvs = stackalloc ID3D11ShaderResourceView*[6] {
+            null,
             null,
             null,
             null,
             null,
             null,
         };
-        _context.VSSetShaderResources(0, 5, nullSrvs);
+        _context.VSSetShaderResources(0, 6, nullSrvs);
+        _context.PSSetShaderResources(0, 6, nullSrvs);
 
         // 3. Bloom & Museum Tonemap Pass -> Backbuffer
         _context.OMSetBlendState((ID3D11BlendState*)null, blendFactor, 0xffffffff);
@@ -887,7 +821,7 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         _pointerDown = false;
 
         if (wasClick && TryUnprojectToPlane(_lastX, _lastY, out Vector2 worldPt)) {
-            _solver.TryPluckNearest(worldPt, _audio.Synth);
+            _foam.TryInteractAt(worldPt, _audio.Synth);
         }
     }
 
@@ -946,9 +880,8 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         _audio.Dispose();
         DisposeSizedResources();
 
-        _moteSrv.Dispose();
-        _moteUav.Dispose();
-        _moteBuf.Dispose();
+        _dropletSrv.Dispose();
+        _dropletBuf.Dispose();
         _nodeSrv.Dispose();
         _nodeBuf.Dispose();
         _spokeSrv.Dispose();
@@ -957,6 +890,8 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         _ropeMetaBuf.Dispose();
         _ropePointSrv.Dispose();
         _ropePointBuf.Dispose();
+        _bubbleSrv.Dispose();
+        _bubbleBuf.Dispose();
         _cb.Dispose();
 
         _linearClamp.Dispose();
@@ -968,17 +903,15 @@ public sealed unsafe class GpuSoapBubbleSketch : IGpuSketch, IConfigurableSketch
         _blurVPs.Dispose();
         _blurHPs.Dispose();
         _brightPs.Dispose();
-        _fullscreenVs.Dispose();
-        _motePs.Dispose();
-        _moteVs.Dispose();
+        _dropletPs.Dispose();
+        _dropletVs.Dispose();
         _nodePs.Dispose();
         _nodeVs.Dispose();
         _spokePs.Dispose();
         _spokeVs.Dispose();
         _ropePs.Dispose();
         _ropeVs.Dispose();
-        _membranePs.Dispose();
-        _membraneVs.Dispose();
-        _moteCs.Dispose();
+        _clusterPs.Dispose();
+        _fullscreenVs.Dispose();
     }
 }

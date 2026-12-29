@@ -22,11 +22,18 @@ static class Program {
         File.WriteAllText(log, $"[{DateTime.Now:HH:mm:ss}] SoapBubble capture start\n");
 
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+        try {
+            RunCaptureCore(outDir, log);
+        } catch (Exception ex) {
+            File.AppendAllText(log, $"FATAL: {ex}\n");
+            Environment.ExitCode = 1;
+        }
+    }
 
+    private static void RunCaptureCore(string outDir, string log) {
         GpuSoapBubbleSketch sketch = new();
         IConfigurableSketch cfg = sketch;
         SketchOption formOpt = cfg.Options.First(o => o.Name == "Form");
-        SketchOption topoOpt = cfg.Options.First(o => o.Name == "Topology");
         SketchSlider soundSlider = cfg.Sliders.First(s => s.Name == "Sound");
         soundSlider.OnChanged(0.0);
 
@@ -46,37 +53,42 @@ static class Program {
             try {
                 phase++;
                 if (phase == 1) {
-                    // Early Live Genesis (~N = 50..70)
-                    sketch.FastForwardGenesisForCapture(6.5f);
-                    File.AppendAllText(log, $"  genesis_early: N={sketch.CurrentN}, spokes={sketch.ActiveSpokeCount}, ropes={sketch.ActiveRopeCount}\n");
-                } else if (phase == 3) {
-                    host.RequestScreenshot(Path.Combine(outDir, "soap_genesis_early.png"));
-                } else if (phase == 4) {
-                    // Mid Live Genesis (~N = 240+)
-                    sketch.FastForwardGenesisForCapture(11.0f);
-                    File.AppendAllText(log, $"  genesis_mid: N={sketch.CurrentN}, spokes={sketch.ActiveSpokeCount}, ropes={sketch.ActiveRopeCount}\n");
-                } else if (phase == 6) {
-                    host.RequestScreenshot(Path.Combine(outDir, "soap_genesis_mid.png"));
-                } else if (phase == 7) {
-                    // Rose Window (N = 360, Plateau 120-deg cells)
+                    // 1. Settled ~22-cell cluster BEFORE pop
                     formOpt.OnSelected(2);
-                    File.AppendAllText(log, $"  rose_360: N={sketch.CurrentN}, spokes={sketch.ActiveSpokeCount}, ropes={sketch.ActiveRopeCount}\n");
+                    sketch.SetPaused(true);
+                    File.AppendAllText(log, $"  1_before_pop: N={sketch.CurrentN}, spokes={sketch.ActiveSpokeCount}, cells={sketch.ActiveCellCount}, films={sketch.ActiveFilmCount}\n");
+                } else if (phase == 3) {
+                    host.RequestScreenshot(Path.Combine(outDir, "soap_1_before_pop.png"));
+                } else if (phase == 4) {
+                    // 2. Trigger pop & step 90ms so ruptured seam is half-unzipped with Culick droplets & recoiling walls!
+                    sketch.TriggerPopForCapture();
+                    sketch.FastForwardForCapture(0.09f, enablePop: false);
+                    File.AppendAllText(log, $"  2_mid_pop: cells={sketch.ActiveCellCount}, films={sketch.ActiveFilmCount}, pops={sketch.PopCount}\n");
+                } else if (phase == 6) {
+                    host.RequestScreenshot(Path.Combine(outDir, "soap_2_mid_pop.png"));
+                } else if (phase == 7) {
+                    // 3. Step 1.4s further so the united chamber settles into its new Plateau conformation!
+                    sketch.FastForwardForCapture(1.40f, enablePop: false);
+                    File.AppendAllText(log, $"  3_settled_after_pop: cells={sketch.ActiveCellCount}, films={sketch.ActiveFilmCount}\n");
                 } else if (phase == 9) {
-                    host.RequestScreenshot(Path.Combine(outDir, "soap_rose_360.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "soap_3_after_pop.png"));
                 } else if (phase == 10) {
-                    // Pairwise Catenaries comparison at N = 120
-                    topoOpt.OnSelected(1);
-                    formOpt.OnSelected(1);
-                    File.AppendAllText(log, $"  pairwise_120: N={sketch.CurrentN}, spokes={sketch.ActiveSpokeCount}, ropes={sketch.ActiveRopeCount}\n");
+                    // 4. Live Foam steady-state (~26s in)
+                    sketch.SetPaused(false);
+                    formOpt.OnSelected(0);
+                    sketch.FastForwardForCapture(26.0f, enablePop: true);
+                    sketch.SetPaused(true);
+                    File.AppendAllText(log, $"  4_live_steady: N={sketch.CurrentN}, spokes={sketch.ActiveSpokeCount}, cells={sketch.ActiveCellCount}, films={sketch.ActiveFilmCount}, pops={sketch.PopCount}\n");
                 } else if (phase == 12) {
-                    host.RequestScreenshot(Path.Combine(outDir, "soap_pairwise_120.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "soap_4_live_steady.png"));
                 } else if (phase == 13) {
-                    // Vaulted Dome (3D)
-                    topoOpt.OnSelected(0);
+                    // 5. Vaulted Dome (3D)
+                    sketch.SetPaused(false);
                     formOpt.OnSelected(4);
-                    File.AppendAllText(log, $"  dome_3d: N={sketch.CurrentN}, spokes={sketch.ActiveSpokeCount}, ropes={sketch.ActiveRopeCount}\n");
+                    sketch.SetPaused(true);
+                    File.AppendAllText(log, $"  5_dome_3d: N={sketch.CurrentN}, cells={sketch.ActiveCellCount}, films={sketch.ActiveFilmCount}\n");
                 } else if (phase == 15) {
-                    host.RequestScreenshot(Path.Combine(outDir, "soap_dome_3d.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "soap_5_dome3d.png"));
                 } else if (phase == 17) {
                     File.AppendAllText(log, "  capture complete OK\n");
                     timer.Stop();
