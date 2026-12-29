@@ -44,6 +44,7 @@ Each subdirectory under [`src/exhibits/`](./src/exhibits) is a self-contained pr
 - **[Physarum](./src/exhibits/Physarum)** & **[PhysarumWorlds](./src/exhibits/PhysarumWorlds)** — Emergent transport networks condensed from millions of simple trail-following agents.
 - **[Quincunx](./src/exhibits/Quincunx)** & **[Repose](./src/exhibits/Repose)** — Two takes on the Galton board: chance becoming Gaussian law by binary coin-flip, and by physical granular collision and angle of repose. ([notes](./src/exhibits/Repose/README.md))
 - **[Sinnet](./src/exhibits/Sinnet)** — Discrete, load-bearing order: braided macramé cordage hung under gravity and swayed by hand. ([notes](./src/exhibits/Sinnet/README.md))
+- **[SoapBubble](./src/exhibits/SoapBubble)** — The Fundamental Theorem of Arithmetic as an iridescent soap froth: prime-power spokes repelling radially while composite integers inflate thin-film catenaries and $120^\circ$ Plateau junctions, voiced in just-intonation prime chords. ([notes](./src/exhibits/SoapBubble/README.md))
 - **[Strange](./src/exhibits/Strange)** — Two million particles tracing the bounded geometry of continuous-time strange attractors in 3-D space.
 
 ---

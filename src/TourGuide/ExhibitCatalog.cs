@@ -22,6 +22,7 @@ internal enum SigilKind
     EndlessShaft,
     MacrameKnot,
     HailstoneArbor,
+    SoapFoam,
     StrangeAttractor,
     GenericGem,
 }
@@ -93,6 +94,16 @@ internal static class ExhibitCatalog
             "Fifty-six thousand integer nodes and 327,680 live sparks spend most of their life slowly morphing across six exact embeddings: concentric hop-distance rings repelling electrostatically around 1, a 3-D torsion watershed, a logarithmic cyclone, a sawtooth altitude cloud, a 2-adic binary rose, and an abyssal plume—plus Chamberland's holomorphic Fatou sea.",
             "Try Electrostatic (Grow) to watch free-space springs and charges bud outward from the single pinned point 1, or watch Auto Metamorphosis unclamp Concentric Rings into relaxed spring equilibrium.",
             "Adjust Morph (2s–45s) · Drag to orbit · Click any branch to pluck its integer trajectory."),
+
+        ["SoapBubble"] = new(
+            "Soap Bubble",
+            "Prime ribs, composite films, and Plateau's law.",
+            "Prime-power chains · Young–Laplace thin films · just-intonation chords",
+            SigilKind.SoapFoam,
+            new SKColor(156, 214, 232),
+            "The arithmetic dual of Hailstone: where 3n+1 forms a cycle-free drainage tree, prime factorization weaves a cellular soap froth. Each unique prime sprouts a logarithmic chain of ringed vertebrae from 1, repelling radially across 360°, while every composite integer with two or more distinct prime factors inflates a translucent, iridescent soap membrane across its terminal prime powers.",
+            "Watch 6, 10, and 15 close the first three-sided cell around 1, then watch 30 = 2·3·5 drop a free 120° Plateau junction right into its center while sounding a pure 4:5:6 triad.",
+            "Drag to tilt into a 3-D vaulted glass dome · Click any spoke or bubble to pluck its prime chord · Compare Plateau Cells and Pairwise Catenaries."),
 
         ["Almost"] = new(
             "Almost",
@@ -335,7 +346,7 @@ internal static class ExhibitCatalog
         // while keeping every room easy to scan!
         string[] preferredOrder =
         {
-            "Leeward", "Littoral", "Hailstone", "Almost", "Sinnet", "Erosion", "Repose", "Quincunx",
+            "Leeward", "Littoral", "Hailstone", "SoapBubble", "Almost", "Sinnet", "Erosion", "Repose", "Quincunx",
             "Chorus", "CircleLimit", "Mandala", "Lenia", "Strange",
             "Physarum", "PhysarumWorlds", "Penrose", "Tiling", "FlowWorlds", "FlowField", "FlowFieldCpu"
         };
@@ -393,9 +404,9 @@ internal static class ExhibitCatalog
             {
                 Id = "geometry-and-chaos",
                 Title = "V · Chaos, Number & Symmetry",
-                Epigraph = "Hailstone watersheds, strange attractors & impossible floors.",
-                Description = "From the towering 3n+1 Collatz watershed and its holomorphic complex plane to two million embers on strange attractors, golden-ratio Penrose kites, and Euclidean symmetries.",
-                ExhibitIds = Filter("Hailstone", "Strange", "Penrose", "Tiling"),
+                Epigraph = "Hailstone watersheds, prime soap foams & impossible floors.",
+                Description = "From the towering 3n+1 Collatz watershed and iridescent prime-factorization soap froths to two million embers on strange attractors, golden-ratio Penrose kites, and Euclidean symmetries.",
+                ExhibitIds = Filter("Hailstone", "SoapBubble", "Strange", "Penrose", "Tiling"),
             },
             new()
             {
@@ -638,6 +649,40 @@ internal static class ExhibitCatalog
                 eastTwig.MoveTo(cx + rad * 0.24f, cy - rad * 0.28f);
                 eastTwig.QuadTo(cx + rad * 0.62f, cy - rad * 0.22f, cx + rad * 0.80f, cy - rad * 0.44f);
                 c.DrawPath(eastTwig, faint);
+                break;
+            }
+
+            case SigilKind.SoapFoam:
+            {
+                // Three 120-deg prime spokes from Origin + billowing catenary arches + central Plateau Y-junction
+                c.DrawCircle(cx, cy, rad * 0.09f, stroke);
+                ReadOnlySpan<float> angles = stackalloc float[] { -MathF.PI * 0.5f, MathF.PI / 6f, 5f * MathF.PI / 6f };
+                Span<(float x, float y)> tips = stackalloc (float x, float y)[3];
+                for (int k = 0; k < 3; k++)
+                {
+                    float a = angles[k];
+                    float tx = cx + MathF.Cos(a) * rad * 0.78f;
+                    float ty = cy + MathF.Sin(a) * rad * 0.78f;
+                    tips[k] = (tx, ty);
+                    c.DrawLine(cx, cy, tx, ty, faint);
+                    c.DrawCircle(cx + MathF.Cos(a) * rad * 0.44f, cy + MathF.Sin(a) * rad * 0.44f, 1.8f, stroke);
+                    c.DrawCircle(tx, ty, 2.2f, stroke);
+                }
+                for (int k = 0; k < 3; k++)
+                {
+                    var p0 = tips[k];
+                    var p1 = tips[(k + 1) % 3];
+                    float midA = angles[k] + MathF.PI / 3f;
+                    using var arch = new SKPath();
+                    arch.MoveTo(p0.x, p0.y);
+                    arch.QuadTo(
+                        cx + MathF.Cos(midA) * rad * 1.06f,
+                        cy + MathF.Sin(midA) * rad * 1.06f,
+                        p1.x,
+                        p1.y);
+                    c.DrawPath(arch, fill);
+                    c.DrawPath(arch, stroke);
+                }
                 break;
             }
 

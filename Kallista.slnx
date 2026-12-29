@@ -23,6 +23,7 @@
     <Project Path="src/exhibits/Quincunx/Quincunx.csproj" />
     <Project Path="src/exhibits/Repose/Repose.csproj" />
     <Project Path="src/exhibits/Sinnet/Sinnet.csproj" />
+    <Project Path="src/exhibits/SoapBubble/SoapBubble.csproj" />
     <Project Path="src/exhibits/Strange/Strange.csproj" />
     <Project Path="src/exhibits/Tiling/Tiling.csproj" />
   </Folder>
