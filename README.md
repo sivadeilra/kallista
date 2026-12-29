@@ -64,6 +64,10 @@ The exhibits sit atop two small shared libraries in [`src/`](./src): [`Kallista.
 
 ---
 
+## MCP
+
+Agents can list, build, run, and read notes through the stdio server in [`mcp/kallista`](./mcp/kallista). Registration and the tool arguments are in that folder's README. C# exhibits still need Windows, the .NET 10 SDK, and a Direct3D 11 GPU. The Chelys crates are a separate Rust workspace and use wgpu.
+
 ## License
 
 Dual-licensed under **[MIT OR Apache-2.0](./LICENSE)**, at your option.

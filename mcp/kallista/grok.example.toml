@@ -1,0 +1,4 @@
+[mcp_servers.kallista]
+command = "python3"
+args = ["mcp/kallista/server.py"]
+enabled = true
