@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Kallista.Canvas/Kallista.Canvas.csproj" />
     <Project Path="src/Kallista.Gpu/Kallista.Gpu.csproj" />
+    <Project Path="src/TourGuide/TourGuide.csproj" />
   </Folder>
   <Folder Name="/src/exhibits/">
     <Project Path="src/exhibits/Almost/Almost.csproj" />
@@ -11,6 +12,7 @@
     <Project Path="src/exhibits/FlowField/FlowField.csproj" />
     <Project Path="src/exhibits/FlowFieldCpu/FlowFieldCpu.csproj" />
     <Project Path="src/exhibits/FlowWorlds/FlowWorlds.csproj" />
+    <Project Path="src/exhibits/Hailstone/Hailstone.csproj" />
     <Project Path="src/exhibits/Leeward/Leeward.csproj" />
     <Project Path="src/exhibits/Lenia/Lenia.csproj" />
     <Project Path="src/exhibits/Littoral/Littoral.csproj" />

@@ -257,15 +257,15 @@ public sealed unsafe class D3D11SketchHost : Control
 
         _sketch.Render(_ctx, frame);
 
-        _swapchain.Present(1, 0);
-        _frameCount++;
-        FrameRendered?.Invoke(frame);
-
         if (_pendingScreenshotPath is { } path)
         {
             _pendingScreenshotPath = null;
             CaptureScreenshot(path);
         }
+
+        _swapchain.Present(1, 0);
+        _frameCount++;
+        FrameRendered?.Invoke(frame);
     }
 
     private void CaptureScreenshot(string path)
@@ -313,6 +313,14 @@ public sealed unsafe class D3D11SketchHost : Control
     {
         if (disposing && _deviceReady)
         {
+            _deviceReady = false;
+            if (_idleHooked)
+            {
+                Application.Idle -= OnApplicationIdle;
+                _idleHooked = false;
+            }
+            _context.ClearState();
+            _context.Flush();
             _sketch.Dispose();
             _backbufferRtv.Dispose();
             _swapchain.Dispose();

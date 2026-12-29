@@ -35,6 +35,7 @@ Each subdirectory under [`src/exhibits/`](./src/exhibits) is a self-contained pr
 - **[CircleLimit](./src/exhibits/CircleLimit)** — Hyperbolic tilings in the Poincaré disk, extending cleanly toward the boundary of the infinite. ([notes](./src/exhibits/CircleLimit/README.md))
 - **[Erosion](./src/exhibits/Erosion)** — Rain on rising strata, where rivers remember by subtraction and canyons record differential hardness down to the sea.
 - **[FlowField](./src/exhibits/FlowField)** / **[FlowFieldCpu](./src/exhibits/FlowFieldCpu)** / **[FlowWorlds](./src/exhibits/FlowWorlds)** — Studies in vector-field transport and filamentary currents.
+- **[Hailstone](./src/exhibits/Hailstone)** — The Collatz conjecture as a living 3-D drainage watershed, logarithmic pitch-class cyclone, and holomorphic complex Fatou sea, voiced in $3:2$ Pythagorean fifths. ([notes](./src/exhibits/Hailstone/README.md))
 - **[Leeward](./src/exhibits/Leeward)** — Museum sculptures, indifferent basalt polyhedra, bronze chimes, and a cloth standard inside a `#000000` wireframe vitrine, weathered by external gales and blown sand until the stone itself dissolves. ([notes](./src/exhibits/Leeward/README.md))
 - **[Lenia](./src/exhibits/Lenia)** — Continuous-space, continuous-time cellular lifeforms gliding and dividing across a kernel field.
 - **[Littoral](./src/exhibits/Littoral)** — The intertidal companion to *Leeward*: ocean wave sets advancing and retreating across a sloped foreshore around sculptures, sea-chimes, and a persistent creeping starfish. ([notes](./src/exhibits/Littoral/README.md))
@@ -47,12 +48,14 @@ Each subdirectory under [`src/exhibits/`](./src/exhibits) is a self-contained pr
 
 ---
 
-## Running an Exhibit
+## Running the Gallery or an Exhibit
 
-Requires Windows and the **.NET 10 SDK** with a Direct3D 11 GPU:
+Requires Windows and the **.NET 10 SDK** with a Direct3D 11 GPU. You can enter the whole collection through the nocturnal **Tour Guide** (with curated thematic walks, auto-walk pacing, and wall placards/studio notes), or run any exhibit directly as a standalone program:
 
 ```powershell
-dotnet build Kallista.slnx -c Release
+dotnet run --project src\TourGuide -c Release
+
+# Or launch any standalone exhibit directly:
 dotnet run --project src\exhibits\Leeward -c Release
 dotnet run --project src\exhibits\Littoral -c Release
 ```

@@ -1804,12 +1804,15 @@ public sealed unsafe class GpuLeewardSketch : IGpuSketch, IConfigurableSketch, I
 
     private void UpdateConstantBuffer(GpuContext ctx, uint activeObj, float sandRamp)
     {
-        Vector3 target = new(0.0f, 0.44f, 0.0f);
+        Vector3 target = new(0.0f, 0.40f, 0.0f);
         float cp = MathF.Cos(_camPitch), sp = MathF.Sin(_camPitch);
         float cy = MathF.Cos(_camYaw), sy = MathF.Sin(_camYaw);
-        Vector3 camPos = target + new Vector3(cp * sy, sp, -cp * cy) * _camDist;
 
         float aspect = (float)Math.Max(1, ctx.Width) / Math.Max(1, ctx.Height);
+        // Pull back gently on narrower viewports (e.g., beside TourGuide's docent drawer) and keep all 12 wireframe edges framed
+        float fitDist = (_camDist + 0.34f) * MathF.Max(1.0f, 1.72f / MathF.Max(0.85f, aspect));
+        Vector3 camPos = target + new Vector3(cp * sy, sp, -cp * cy) * fitDist;
+
         BuildCameraMatrices(camPos, target, Vector3.UnitY, 36f * MathF.PI / 180f, aspect, 0.15f, 20.0f,
             out Matrix4x4 viewProj, out Matrix4x4 invViewProj);
 
