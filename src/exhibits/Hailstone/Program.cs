@@ -49,18 +49,21 @@ static class Program {
             try {
                 phase++;
                 if (phase == 1) {
-                    formOpt.OnSelected(1); // Electrostatic (Grow) — t = 4s
-                    sketch.FastForwardGenesisForCapture(4.0f);
+                    formOpt.OnSelected(1); // Electrostatic (Grow) — dense 45s stage
+                    sketch.FastForwardGenesisForCapture(45.0f);
+                    File.AppendAllText(log, $"  at 45s: alive={sketch.GenesisAliveCount}\n");
                 } else if (phase == 3) {
-                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_04s.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_45s.png"));
                 } else if (phase == 4) {
-                    sketch.FastForwardGenesisForCapture(5.0f); // t = 9s (side filaments budding off main sequence!)
+                    sketch.FastForwardGenesisForCapture(35.0f); // t = 80s (thousands of nodes!)
+                    File.AppendAllText(log, $"  at 80s: alive={sketch.GenesisAliveCount}\n");
                 } else if (phase == 6) {
-                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_09s.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_80s.png"));
                 } else if (phase == 7) {
-                    sketch.FastForwardGenesisForCapture(9.0f); // t = 18s (multi-generation branches repelling!)
+                    sketch.FastForwardGenesisForCapture(35.0f); // t = 115s (very dense swirling teardrop!)
+                    File.AppendAllText(log, $"  at 115s: alive={sketch.GenesisAliveCount}\n");
                 } else if (phase == 9) {
-                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_18s.png"));
+                    host.RequestScreenshot(Path.Combine(outDir, "hailstone_grow_115s.png"));
                 } else if (phase == 10) {
                     formOpt.OnSelected(2); // Electrostatic (Full)
                     sketch.SnapMorph();

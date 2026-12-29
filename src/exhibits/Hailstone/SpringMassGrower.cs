@@ -8,7 +8,8 @@ using System.Numerics;
 /// </summary>
 internal sealed class SpringMassGrower {
     private const int GridRes = 128;
-    private const int HashRes = 32; // Coarse 32x32 hash so +/-2 cells always spans ~16% of the viewport!
+    private const int HashRes = 32;
+    private const int PbdHashRes = 64;
 
     private readonly CollatzGraph _graph;
     private readonly int _nodeCount;
@@ -29,7 +30,12 @@ internal sealed class SpringMassGrower {
     private readonly int[] _chainId;
     private readonly int[] _cellHead = new int[HashRes * HashRes];
     private readonly int[] _nextInCell;
+    private readonly int[] _pbdHead = new int[PbdHashRes * PbdHashRes];
+    private readonly int[] _pbdNext;
     private int _nextChainId = 1;
+    private float _lastMinX = -4f;
+    private float _lastMinY = -4f;
+    private float _lastInvSpan = 1f;
 
     // Unbiased 128x128 6-level Gaussian electrostatic potential pyramid (zero LIFO neighbor bias!)
     private readonly float[] _rho128 = new float[128 * 128];
@@ -70,6 +76,7 @@ internal sealed class SpringMassGrower {
         _aliveOrder = new int[_nodeCount];
         _chainId = new int[_nodeCount];
         _nextInCell = new int[_nodeCount];
+        _pbdNext = new int[_nodeCount];
 
         Array.Fill(_evenChild, -1);
         Array.Fill(_oddChild, -1);
@@ -369,18 +376,29 @@ internal sealed class SpringMassGrower {
         }
 
         // Assign a fresh ChainId whenever a side filament buds off an already-occupied parent,
-        // so the new filament repels the main sequence along its entire length!
+        // and bud toward the side with LOWER local charge density (-grad Phi) so filaments explore open lagoons!
         bool isOdd = (_graph.Values[u] & 1UL) != 0UL;
         int sib = isOdd ? _evenChild[p] : _oddChild[p];
         float angleTurn;
         float initSpeed;
         if (sib >= 0 && _alive[sib]) {
             _chainId[u] = ++_nextChainId;
+            float perpX = -dirY;
+            float perpY = dirX;
+
+            float gx = Math.Clamp(2f + (_px[p] - _lastMinX) * _lastInvSpan, 1.5f, GridRes - 3.5f);
+            float gy = Math.Clamp(2f + (_py[p] - _lastMinY) * _lastInvSpan, 1.5f, GridRes - 3.5f);
+            SampleGradient(_phi128, GridRes, gx, gy, out float dPhidx, out float dPhidy);
+            float emptyFieldDot = (-dPhidx) * perpX + (-dPhidy) * perpY;
+
             float sdx = _px[sib] - _px[p];
             float sdy = _py[sib] - _py[p];
-            float cross = dirX * sdy - dirY * sdx;
-            angleTurn = cross >= 0f ? -0.82f : 0.82f; // Proud ~47-degree side-budding kick!
-            initSpeed = 1.65f;
+            float sibSide = perpX * sdx + perpY * sdy;
+
+            // Prefer empty electrostatic space, breaking ties opposite to existing sibling!
+            float sideBias = emptyFieldDot * 2.5f - sibSide * 1.2f;
+            angleTurn = sideBias >= 0f ? 0.88f : -0.88f; // ~50-degree side-budding kick into open space!
+            initSpeed = 1.75f;
         } else {
             _chainId[u] = _chainId[p];
             angleTurn = 0f;
@@ -424,6 +442,9 @@ internal sealed class SpringMassGrower {
         float minX = meanX - halfSpan;
         float minY = meanY - halfSpan;
         float invSpan = (GridRes - 4f) / (2f * halfSpan);
+        _lastMinX = minX;
+        _lastMinY = minY;
+        _lastInvSpan = invSpan;
 
         // --------------------------------------------------------------------
         // A. Splat 100% of alive charges onto 128x128 grid + populate spatial hash
@@ -485,7 +506,8 @@ internal sealed class SpringMassGrower {
         // C. Evaluate Multi-Scale Electrostatic Field + Calibrated Thomson Harmonic Bowl
         //    (Active harmonic bowl at 1.15 * rmsR squeezes 2-lobe dipoles into full 360-deg delta!)
         // --------------------------------------------------------------------
-        float targetBowlR = MathF.Max(2.5f, rmsR * 1.12f);
+        // Generous harmonic outer envelope (2.15 * rmsR) so growing tips never hit a hard wall and U-turn!
+        float targetBowlR = MathF.Max(5.0f, rmsR * 2.15f + 4.0f);
 
         // Also compute a 24-sector angular charge histogram around (0, 0) so crowded quadrants
         // smoothly push ancestor boughs into empty angular sectors across all 360 degrees!
@@ -502,6 +524,7 @@ internal sealed class SpringMassGrower {
 
         for (int idx = 1; idx < _aliveCount; idx++) {
             int u = _aliveOrder[idx];
+            int p = (int)_graph.Nodes[u].ParentIdx;
             float ux = _px[u];
             float uy = _py[u];
 
@@ -509,12 +532,25 @@ internal sealed class SpringMassGrower {
             float gy = Math.Clamp(2f + (uy - minY) * invSpan, 1.5f, GridRes - 3.5f);
             SampleGradient(_phi128, GridRes, gx, gy, out float dPhidx, out float dPhidy);
 
-            float efX = -dPhidx * fieldGain * 1.35f;
-            float efY = -dPhidy * fieldGain * 1.35f;
+            float efX = -dPhidx * fieldGain * 1.45f;
+            float efY = -dPhidy * fieldGain * 1.45f;
             float efMag = MathF.Sqrt(efX * efX + efY * efY);
             if (efMag > 10.5f) {
                 efX *= 10.5f / efMag;
                 efY *= 10.5f / efMag;
+            }
+
+            // Local forward tip growth along (pos[u] - pos[p]) (NOT global radial out from 1!),
+            // so inward-budding side filaments glide freely into open inner lagoons!
+            bool isTip = (_evenChild[u] < 0 || !_alive[_evenChild[u]]) && (_oddChild[u] < 0 || !_alive[_oddChild[u]]);
+            if (isTip) {
+                float sdx = ux - _px[p];
+                float sdy = uy - _py[p];
+                float sLen = MathF.Sqrt(sdx * sdx + sdy * sdy);
+                if (sLen > 1e-4f) {
+                    efX += (sdx / sLen) * 1.55f;
+                    efY += (sdy / sLen) * 1.55f;
+                }
             }
 
             float rOrig = MathF.Sqrt(ux * ux + uy * uy);
@@ -524,13 +560,13 @@ internal sealed class SpringMassGrower {
                 float tx = -ry;
                 float ty = rx;
 
-                bool isTip = (_evenChild[u] < 0 || !_alive[_evenChild[u]]) && (_oddChild[u] < 0 || !_alive[_oddChild[u]]);
-                float pullOut = isTip ? 1.65f : 0.45f;
-                float bowlIn = rOrig > targetBowlR ? (rOrig - targetBowlR) * 1.85f : 0f;
-                efX += rx * (pullOut - bowlIn);
-                efY += ry * (pullOut - bowlIn);
+                // Soft outer bowl + tiny exclusion halo right around pinned 1 itself (r < 1.1)
+                float bowlIn = rOrig > targetBowlR ? (rOrig - targetBowlR) * 1.45f : 0f;
+                float rootKeepOut = rOrig < 1.1f && p > 0 ? (1.1f - rOrig) * 4.0f : 0f;
+                efX += rx * (rootKeepOut - bowlIn);
+                efY += ry * (rootKeepOut - bowlIn);
 
-                // Smooth azimuthal pressure from crowded sectors into neighboring empty sectors!
+                // Gentle rotational swirl (preserving the lovely teardrop gesture without crushing strands together!)
                 float ang = MathF.Atan2(uy, ux);
                 if (ang < 0f) ang += MathF.Tau;
                 float fBin = ang / MathF.Tau * 24f;
@@ -538,24 +574,21 @@ internal sealed class SpringMassGrower {
                 int bPrev = (b0 + 23) % 24;
                 int bNext = (b0 + 1) % 24;
                 int bPrev2 = (b0 + 22) % 24;
-                int bNext2 = (b0 + 2) % 24;
+                int bNext2 = (b0 + 24 + 2) % 24;
                 float dSector = ((sectorQ[bPrev] + 0.5f * sectorQ[bPrev2]) - (sectorQ[bNext] + 0.5f * sectorQ[bNext2])) / avgBin;
-                float tangForce = Math.Clamp(dSector * 1.85f, -4.5f, 4.5f);
+                float tangForce = Math.Clamp(dSector * 0.95f, -1.65f, 1.65f) + 0.28f;
                 efX += tx * tangForce;
                 efY += ty * tangForce;
             }
 
             // Crisp Cross-Chain Short-Range Coulomb Repulsion (_chainId[u] != _chainId[v]) on 32x32 hash:
-            // +/-2 cells covers ~16% of the viewport at EVERY zoom scale so side filaments push cleanly
-            // away from the main sequence across several edge lengths and NEVER zip back onto it!
-            int p = (int)_graph.Nodes[u].ParentIdx;
             int chainU = _chainId[u];
             int hx = Math.Clamp((int)(1f + (ux - minX) * hashInvSpan), 0, HashRes - 1);
             int hy = Math.Clamp((int)(1f + (uy - minY) * hashInvSpan), 0, HashRes - 1);
-            float crossRange = MathF.Max(hashCellSize * 1.8f, _restLen[u] * 4.8f);
+            float crossRange = MathF.Max(hashCellSize * 1.8f, _restLen[u] * 5.2f);
             float crossRangeSq = crossRange * crossRange;
-            float strength = _aliveCount < 8000 ? 7.5f : 2.8f;
-            float maxRep = _aliveCount < 8000 ? 15.0f : 6.5f;
+            float strength = _aliveCount < 8000 ? 9.5f : 3.2f;
+            float maxRep = _aliveCount < 8000 ? 22.0f : 7.5f;
 
             float repX = 0f;
             float repY = 0f;
@@ -565,13 +598,13 @@ internal sealed class SpringMassGrower {
                 int rowOff = ny * HashRes;
                 for (int nx = Math.Max(0, hx - 2); nx <= Math.Min(HashRes - 1, hx + 2); nx++) {
                     int v = _cellHead[rowOff + nx];
-                    while (v >= 0 && pairs < 128) {
+                    while (v >= 0 && pairs < 160) {
                         if (_chainId[v] != chainU && v != p && (int)_graph.Nodes[v].ParentIdx != u) {
                             float dx = ux - _px[v];
                             float dy = uy - _py[v];
                             float d2 = dx * dx + dy * dy;
                             if (d2 < crossRangeSq && d2 > 1e-6f) {
-                                float soft = d2 + 0.10f;
+                                float soft = d2 + 0.08f;
                                 float inv = strength / (soft * MathF.Sqrt(soft));
                                 repX += dx * inv;
                                 repY += dy * inv;
@@ -614,36 +647,22 @@ internal sealed class SpringMassGrower {
         }
 
         // --------------------------------------------------------------------
-        // D. Tension-Silk Springs + Strong Catenary Smoothing + Anti-Foldback Outward Bias
+        // D. Tension-Silk Springs + Strong Catenary Smoothing (NO global radial push!)
         // --------------------------------------------------------------------
         const float kSpring = 16.0f;
-        const float kCatenary = 18.0f;
+        const float kCatenary = 16.0f;
 
         for (int idx = 1; idx < _aliveCount; idx++) {
             int u = _aliveOrder[idx];
             int p = (int)_graph.Nodes[u].ParentIdx;
 
-            // Gentle outward step bias relative to parent's radial vector so u NEVER overtakes/folds behind p into S-bends!
-            float pRad = MathF.Sqrt(_px[p] * _px[p] + _py[p] * _py[p]);
-            if (pRad > 1e-3f) {
-                float prx = _px[p] / pRad;
-                float pry = _py[p] / pRad;
-                float radialProj = (_px[u] - _px[p]) * prx + (_py[u] - _py[p]) * pry;
-                float minOut = _restLen[u] * 0.28f;
-                if (radialProj < minOut) {
-                    float pushOut = (minOut - radialProj) * 14.0f;
-                    _fx[u] += prx * pushOut;
-                    _fy[u] += pry * pushOut;
-                }
-            }
-
             float dx = _px[u] - _px[p];
             float dy = _py[u] - _py[p];
             float dist = MathF.Sqrt(dx * dx + dy * dy);
-            float slackRest = _restLen[u] * 0.55f;
+            float slackRest = _restLen[u] * 0.62f;
 
             if (dist > 1e-5f) {
-                float stretch = MathF.Max(0f, dist - slackRest);
+                float stretch = dist >= slackRest ? (dist - slackRest) : (dist - slackRest) * 0.20f;
                 float sForce = -kSpring * stretch / dist;
                 float sfx = dx * sForce;
                 float sfy = dy * sForce;
@@ -660,7 +679,7 @@ internal sealed class SpringMassGrower {
             int cO = _oddChild[u];
             bool hasE = cE >= 0 && _alive[cE];
             bool hasO = cO >= 0 && _alive[cO];
-            if (hasE ^ hasO) {
+            if (hasE ^ hasO && _chainId[u] == _chainId[p]) {
                 int child = hasE ? cE : cO;
                 float midX = 0.5f * (_px[p] + _px[child]);
                 float midY = 0.5f * (_py[p] + _py[child]);
@@ -678,7 +697,7 @@ internal sealed class SpringMassGrower {
                 float sdx = _px[cE] - _px[cO];
                 float sdy = _py[cE] - _py[cO];
                 float sd2 = sdx * sdx + sdy * sdy + 0.08f;
-                float push = 4.5f / sd2;
+                float push = 5.5f / sd2;
                 _fx[cE] += sdx * push;
                 _fy[cE] += sdy * push;
                 _fx[cO] -= sdx * push;
@@ -715,61 +734,103 @@ internal sealed class SpringMassGrower {
         _py[0] = 0f;
 
         // --------------------------------------------------------------------
-        // F. 2-Pass PBD Outward Silk Projection: guarantees dr/ds > 0 along every branch
-        //    (100% impossible to fold back into S-loops!) while keeping radial distances
-        //    completely unlocked from concentric rings!
+        // F. PBD Local Forward-Cone + Hard Cross-Chain Minimum-Clearance Projection!
+        //    - NO global ru >= rp circle barrier (branches can freely curve & bud INWARD into empty lagoons!)
+        //    - Local stem cone prevents sharp single-joint hairpin kinks
+        //    - Hard cross-chain separation guarantees distinct filaments NEVER merge or braid into ropes!
         // --------------------------------------------------------------------
-        // Measure outward radial monotonicity from the branching crown (16, once born) so branches
-        // leaving 16 can sweep freely into ALL 360 degrees (including behind the short 1..16 stem)!
-        bool has16 = _graph.TryGetNodeIndex(16UL, out int crown16) && _alive[crown16];
-        float crownX = has16 ? _px[crown16] : 0f;
-        float crownY = has16 ? _py[crown16] : 0f;
+        float pbdInvSpan = (PbdHashRes - 2f) / (2f * halfSpan);
+        Array.Fill(_pbdHead, -1);
+        for (int idx = 1; idx < _aliveCount; idx++) {
+            int u = _aliveOrder[idx];
+            int bx = Math.Clamp((int)(1f + (_px[u] - minX) * pbdInvSpan), 0, PbdHashRes - 1);
+            int by = Math.Clamp((int)(1f + (_py[u] - minY) * pbdInvSpan), 0, PbdHashRes - 1);
+            int bCell = by * PbdHashRes + bx;
+            _pbdNext[u] = _pbdHead[bCell];
+            _pbdHead[bCell] = u;
+        }
 
-        for (int pass = 0; pass < 3; pass++) {
+        for (int pass = 0; pass < 2; pass++) {
             for (int idx = 1; idx < _aliveCount; idx++) {
                 int u = _aliveOrder[idx];
                 int p = (int)_graph.Nodes[u].ParentIdx;
-                int d = _graph.StepsToOne[u];
+                int chainU = _chainId[u];
+                bool sameChain = (chainU == _chainId[p]);
 
+                // 1. Hard cross-chain minimum clearance corridor at ALL node counts: distinct filaments never braid!
+                {
+                    int bx = Math.Clamp((int)(1f + (_px[u] - minX) * pbdInvSpan), 0, PbdHashRes - 1);
+                    int by = Math.Clamp((int)(1f + (_py[u] - minY) * pbdInvSpan), 0, PbdHashRes - 1);
+                    int checks = 0;
+
+                    for (int ny = Math.Max(0, by - 1); ny <= Math.Min(PbdHashRes - 1, by + 1); ny++) {
+                        int rowOff = ny * PbdHashRes;
+                        for (int nx = Math.Max(0, bx - 1); nx <= Math.Min(PbdHashRes - 1, bx + 1); nx++) {
+                            int v = _pbdHead[rowOff + nx];
+                            while (v >= 0 && checks < 56) {
+                                if (v > u && _chainId[v] != chainU && v != p && (int)_graph.Nodes[v].ParentIdx != u) {
+                                    float cdx = _px[u] - _px[v];
+                                    float cdy = _py[u] - _py[v];
+                                    float minSep = 0.96f * MathF.Min(_restLen[u], _restLen[v]);
+                                    float d2 = cdx * cdx + cdy * cdy;
+                                    if (d2 < minSep * minSep && d2 > 1e-7f) {
+                                        float dist = MathF.Sqrt(d2);
+                                        float push = (minSep - dist) * 0.45f / dist;
+                                        _px[u] += cdx * push;
+                                        _py[u] += cdy * push;
+                                        _px[v] -= cdx * push;
+                                        _py[v] -= cdy * push;
+                                    }
+                                    checks++;
+                                }
+                                v = _pbdNext[v];
+                            }
+                        }
+                    }
+                }
+
+                // 2. Smooth catenary silk along interior single-chain nodes (gentle at fork shoulders)
                 int cE = _evenChild[u];
                 int cO = _oddChild[u];
                 bool hasE = cE >= 0 && _alive[cE];
                 bool hasO = cO >= 0 && _alive[cO];
                 if (hasE ^ hasO) {
                     int child = hasE ? cE : cO;
-                    // Gentle shoulder at the first node of a newly branched side filament so it keeps a proud Y-angle!
-                    float catWeight = (_chainId[u] != _chainId[p]) ? 0.08f : 0.32f;
+                    float catWeight = sameChain ? 0.26f : 0.04f;
                     float mx = 0.5f * (_px[p] + _px[child]);
                     float my = 0.5f * (_py[p] + _py[child]);
                     _px[u] += (mx - _px[u]) * catWeight;
                     _py[u] += (my - _py[u]) * catWeight;
                 }
 
-                float ox = d > 4 ? crownX : 0f;
-                float oy = d > 4 ? crownY : 0f;
-                float pdx = _px[p] - ox;
-                float pdy = _py[p] - oy;
-                float udx = _px[u] - ox;
-                float udy = _py[u] - oy;
-
-                float rp = MathF.Sqrt(pdx * pdx + pdy * pdy);
-                float ru = MathF.Sqrt(udx * udx + udy * udy);
-                float minR = rp + _restLen[u] * 0.42f;
-                if (ru < minR) {
-                    if (ru > 1e-5f) {
-                        float scale = minR / ru;
-                        _px[u] = ox + udx * scale;
-                        _py[u] = oy + udy * scale;
-                    } else {
-                        _px[u] = ox + minR;
-                        _py[u] = oy;
+                // 3. Local forward cone relative to parent's incoming tangent (p - gp), NOT global origin 1!
+                //    Prevents local 1-hop hairpins while letting chains curve freely inward into empty lagoons!
+                if (p > 0 && sameChain) {
+                    int gp = (int)_graph.Nodes[p].ParentIdx;
+                    float tdx = _px[p] - _px[gp];
+                    float tdy = _py[p] - _py[gp];
+                    float tLen = MathF.Sqrt(tdx * tdx + tdy * tdy);
+                    if (tLen > 1e-4f) {
+                        float tx = tdx / tLen;
+                        float ty = tdy / tLen;
+                        float sdx = _px[u] - _px[p];
+                        float sdy = _py[u] - _py[p];
+                        float fwd = sdx * tx + sdy * ty;
+                        float minFwd = _restLen[u] * 0.72f;
+                        if (fwd < minFwd) {
+                            float lift = (minFwd - fwd) * 0.75f;
+                            _px[u] += tx * lift;
+                            _py[u] += ty * lift;
+                        }
                     }
                 }
 
+                // 4. Edge length bounds [0.48 * rest .. 1.55 * rest] so dots stay evenly spaced along every filament
                 float edx = _px[u] - _px[p];
                 float edy = _py[u] - _py[p];
                 float eLen = MathF.Sqrt(edx * edx + edy * edy);
-                float maxEdge = _restLen[u] * 1.65f;
+                float minEdge = _restLen[u] * 0.48f;
+                float maxEdge = _restLen[u] * 1.55f;
                 if (eLen > maxEdge && eLen > 1e-5f) {
                     float pull = (eLen - maxEdge) / eLen * 0.5f;
                     _px[u] -= edx * pull;
@@ -778,6 +839,10 @@ internal sealed class SpringMassGrower {
                         _px[p] += edx * pull * 0.5f;
                         _py[p] += edy * pull * 0.5f;
                     }
+                } else if (eLen < minEdge && eLen > 1e-5f) {
+                    float push = (minEdge - eLen) / eLen * 0.5f;
+                    _px[u] += edx * push;
+                    _py[u] += edy * push;
                 }
             }
             _px[0] = 0f;

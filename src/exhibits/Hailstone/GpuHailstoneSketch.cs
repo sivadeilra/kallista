@@ -342,14 +342,16 @@ public sealed unsafe class GpuHailstoneSketch : IGpuSketch, IConfigurableSketch,
         _camPitch = pitch;
     }
 
+    internal int GenesisAliveCount => _grower.AliveCount;
+
     internal void FastForwardGenesisForCapture(float totalSeconds) {
-        const float step = 1f / 60f;
+        const float step = 1f / 45f;
         int ticks = (int)MathF.Ceiling(totalSeconds / step);
         for (int i = 0; i < ticks; i++) {
             for (int g = 0; g < _nodeGlowCpu.Length; g++) {
                 _nodeGlowCpu[g] *= 0.94f;
             }
-            _grower.Step(step, 1.45f, _nodeGlowCpu, _audio.Synth, _genesisPosCpu, out _, out _);
+            _grower.Step(step, 1.0f, _nodeGlowCpu, _audio.Synth, _genesisPosCpu, out _, out _);
         }
     }
 
