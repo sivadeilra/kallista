@@ -28,6 +28,12 @@ to make your own contribution, please do! Feel free to open a PR, or to open an 
 
 ## The Exhibits
 
+[![Five frames from the demo showing a branching tree of light, a rose window and three patterns in moving sand](./media/kallista-demo.jpg)](./media/kallista-demo.mp4?raw=true)
+
+[**Watch five exhibits in motion**](./media/kallista-demo.mp4?raw=true) · 20 seconds · silent MP4 · 9.6 MB
+
+This short film interprets Hailstone, SoapBubble and three Chelys exhibits (Chladni, Spectral Plate and Fountain) using an offline CPU renderer.
+
 Each subdirectory under [`src/exhibits/`](./src/exhibits) is a self-contained program—no shared scene graph, no heavy engine, just a window, a GPU device, and whatever mathematics the piece requires. They are meant to be run rather than explained; several carry studio notes in their own `README.md`.
 
 - **[Almost](./src/exhibits/Almost)** — Asemic pages written stroke by stroke in an invented hand, holding every statistical rhythm of language except meaning.
