@@ -24,6 +24,7 @@ internal enum SigilKind
     HailstoneArbor,
     SoapFoam,
     PrismCaustic,
+    CraquelureVessel,
     StrangeAttractor,
     GenericGem,
 }
@@ -115,6 +116,16 @@ internal static class ExhibitCatalog
             "Inside a pitch-black optical darkroom, crown and flint prisms, spherical lenses, raindrops, silvered mirrors, and whispering-gallery microresonators bend millions of spectral photons solely by slowing light down. Where the ray mapping folds back on itself, faint mist condenses into razor-sharp cusps, nephroids, and 42° Descartes rainbows.",
             "Try Newton's Experimentum to watch dispersed colors recombine, Descartes' Raindrop for the returning 42° rainbow, or Whispering Gallery for sustained total internal reflection.",
             "Drag inside any optic to slide it · Drag its outer rim to rotate · Drag dark space to aim the beam."),
+
+        ["Craquelure"] = new(
+            "Craquelure",
+            "How tension remembers order.",
+            "Isotropic Cauchy–Born stress tensor · 90° T-junctions · Kintsugi gold · singing porcelain",
+            SigilKind.CraquelureVessel,
+            new SKColor(162, 198, 184),
+            "As a freshly fired celadon glaze cools on its ceramic body, traction-free walls along early Iron Wire fissures relax perpendicular tension while keeping parallel tension high—steering every younger Gold Thread crack smoothly into a 90° T-junction, while freshly cooled vessels ring with crystalline kai-pian pings.",
+            "Compare Song Ge Celadon's two-stage Gold Thread & Iron Wire crazing against Kintsugi 24k gold repairs, 120° Columnar Basalt, and View → Photoelastic stress fringes.",
+            "Click anywhere to apply a cold-drop fracture shock · Drag to brush gold lacquer, tea, or cobalt ink."),
 
         ["Almost"] = new(
             "Almost",
@@ -360,6 +371,7 @@ internal static class ExhibitCatalog
             "Leeward",
             "Littoral",
             "Caustic",
+            "Craquelure",
             "Hailstone",
             "SoapBubble",
             "Almost",
@@ -427,8 +439,8 @@ internal static class ExhibitCatalog
                 Id = "memory-and-life",
                 Title = "IV · Memory, Life & Script",
                 Epigraph = "Traces that outlast what made them.",
-                Description = "Rivers cutting memory into rising rock, slime-mold arteries condensing from scent, continuous solitons gliding in Lenia, and asemic pages written right at the threshold of meaning.",
-                ExhibitIds = Filter("Erosion", "PhysarumWorlds", "Lenia", "Almost"),
+                Description = "Cooling porcelain glazes recording their fracture chronology in 90° T-junctions, rivers cutting memory into rising rock, slime-mold arteries condensing from scent, Lenia solitons, and asemic pages at the threshold of meaning.",
+                ExhibitIds = Filter("Craquelure", "Erosion", "PhysarumWorlds", "Lenia", "Almost"),
             },
             new()
             {
@@ -749,6 +761,32 @@ internal static class ExhibitCatalog
                     };
                     c.DrawLine(px + rad * 0.28f, cy - rad * 0.14f, cx + rad * 0.92f, cy + ray.dy * rad, sp);
                 }
+                break;
+            }
+
+            case SigilKind.CraquelureVessel:
+            {
+                // Celadon dish rim + hierarchical primary crack & 90-degree gold T-junctions
+                float R = rad * 0.88f;
+                c.DrawCircle(cx, cy, R, fill);
+                c.DrawCircle(cx, cy, R, stroke);
+
+                using var mainCrack = new SKPath();
+                mainCrack.MoveTo(cx - R * 0.86f, cy - R * 0.48f);
+                mainCrack.QuadTo(cx - R * 0.08f, cy - R * 0.06f, cx + R * 0.78f, cy + R * 0.60f);
+                c.DrawPath(mainCrack, stroke);
+
+                using var goldPaint = new SKPaint
+                {
+                    IsAntialias = true,
+                    Style = SKPaintStyle.Stroke,
+                    StrokeWidth = 1.20f,
+                    Color = new SKColor(226, 174, 88, 224),
+                };
+
+                c.DrawLine(cx - R * 0.14f, cy - R * 0.10f, cx + R * 0.42f, cy - R * 0.88f, goldPaint);
+                c.DrawLine(cx + R * 0.24f, cy + R * 0.18f, cx - R * 0.48f, cy + R * 0.86f, goldPaint);
+                c.DrawLine(cx - R * 0.09f, cy + R * 0.42f, cx + R * 0.48f, cy + R * 0.86f, faint);
                 break;
             }
 
