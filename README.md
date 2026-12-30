@@ -37,6 +37,7 @@ This short film interprets Hailstone, SoapBubble and three Chelys exhibits (Chla
 Each subdirectory under [`src/exhibits/`](./src/exhibits) is a self-contained program—no shared scene graph, no heavy engine, just a window, a GPU device, and whatever mathematics the piece requires. They are meant to be run rather than explained; several carry studio notes in their own `README.md`.
 
 - **[Almost](./src/exhibits/Almost)** — Asemic pages written stroke by stroke in an invented hand, holding every statistical rhythm of language except meaning.
+- **[Caustic](./src/exhibits/Caustic)** — An optical darkroom bench of crown and flint prisms, lenses, raindrops, mirrors, and whispering-gallery resonators: millions of CIE 1931 spectral photons tracing Cauchy dispersion, Fresnel polarization, and catastrophe cusps to a glass armonica. ([notes](./src/exhibits/Caustic/README.md))
 - **[Chorus](./src/exhibits/Chorus)** — Coupled phase oscillators drifting between incoherence, rolling waves, and chimera states, with overtone synthesis. ([notes](./src/exhibits/Chorus/README.md))
 - **[CircleLimit](./src/exhibits/CircleLimit)** — Hyperbolic tilings in the Poincaré disk, extending cleanly toward the boundary of the infinite. ([notes](./src/exhibits/CircleLimit/README.md))
 - **[Erosion](./src/exhibits/Erosion)** — Rain on rising strata, where rivers remember by subtraction and canyons record differential hardness down to the sea.

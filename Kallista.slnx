@@ -6,6 +6,7 @@
   </Folder>
   <Folder Name="/src/exhibits/">
     <Project Path="src/exhibits/Almost/Almost.csproj" />
+    <Project Path="src/exhibits/Caustic/Caustic.csproj" />
     <Project Path="src/exhibits/Chorus/Chorus.csproj" />
     <Project Path="src/exhibits/CircleLimit/CircleLimit.csproj" />
     <Project Path="src/exhibits/Erosion/Erosion.csproj" />

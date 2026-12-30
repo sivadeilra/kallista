@@ -23,6 +23,7 @@ internal enum SigilKind
     MacrameKnot,
     HailstoneArbor,
     SoapFoam,
+    PrismCaustic,
     StrangeAttractor,
     GenericGem,
 }
@@ -104,6 +105,16 @@ internal static class ExhibitCatalog
             "Composite integers trace boundaries across logarithmic prime-power chains, recursively bisecting existing soap chambers into disjoint bubbles that relax into 120° Plateau contact along curved Apollonius septa. As aged films thin and pop, adjacent bubbles unite in a high-energy capillary slosh—or burst into mist—keeping the cluster airy and alive.",
             "Watch a shared internal wall pop into Culick mist droplets as two chambers snap into a wobbling oval and settle into one larger bubble, or switch Scaffold to Prime Scaffold to reveal the radiating prime chains.",
             "Click any shared wall to unite two bubbles (or an outer dome to burst it) · Drag to orbit in 3-D · Adjust Pop Rate."),
+
+        ["Caustic"] = new(
+            "Caustic",
+            "A shape of slower time.",
+            "CIE 1931 XYZ photon tracing · Cauchy dispersion · Fresnel polarization · glass armonica",
+            SigilKind.PrismCaustic,
+            new SKColor(196, 214, 246),
+            "Inside a pitch-black optical darkroom, crown and flint prisms, spherical lenses, raindrops, silvered mirrors, and whispering-gallery microresonators bend millions of spectral photons solely by slowing light down. Where the ray mapping folds back on itself, faint mist condenses into razor-sharp cusps, nephroids, and 42° Descartes rainbows.",
+            "Try Newton's Experimentum to watch dispersed colors recombine, Descartes' Raindrop for the returning 42° rainbow, or Whispering Gallery for sustained total internal reflection.",
+            "Drag inside any optic to slide it · Drag its outer rim to rotate · Drag dark space to aim the beam."),
 
         ["Almost"] = new(
             "Almost",
@@ -346,9 +357,28 @@ internal static class ExhibitCatalog
         // while keeping every room easy to scan!
         string[] preferredOrder =
         {
-            "Leeward", "Littoral", "Hailstone", "SoapBubble", "Almost", "Sinnet", "Erosion", "Repose", "Quincunx",
-            "Chorus", "CircleLimit", "Mandala", "Lenia", "Strange",
-            "Physarum", "PhysarumWorlds", "Penrose", "Tiling", "FlowWorlds", "FlowField", "FlowFieldCpu"
+            "Leeward",
+            "Littoral",
+            "Caustic",
+            "Hailstone",
+            "SoapBubble",
+            "Almost",
+            "Sinnet",
+            "Erosion",
+            "Repose",
+            "Quincunx",
+            "Chorus",
+            "CircleLimit",
+            "Mandala",
+            "Lenia",
+            "Strange",
+            "Physarum",
+            "PhysarumWorlds",
+            "Penrose",
+            "Tiling",
+            "FlowWorlds",
+            "FlowField",
+            "FlowFieldCpu",
         };
 
         return list
@@ -403,10 +433,10 @@ internal static class ExhibitCatalog
             new()
             {
                 Id = "geometry-and-chaos",
-                Title = "V · Chaos, Number & Symmetry",
-                Epigraph = "Hailstone watersheds, prime soap foams & impossible floors.",
-                Description = "From the towering 3n+1 Collatz watershed and iridescent prime-factorization soap froths to two million embers on strange attractors, golden-ratio Penrose kites, and Euclidean symmetries.",
-                ExhibitIds = Filter("Hailstone", "SoapBubble", "Strange", "Penrose", "Tiling"),
+                Title = "V · Light, Number & Symmetry",
+                Epigraph = "Caustic cusps, hailstone watersheds, prime soap foams & impossible floors.",
+                Description = "From refractive optical catastrophes in crown and flint glass to the towering 3n+1 Collatz watershed, iridescent prime-factorization soap froths, strange attractors, and golden-ratio Penrose kites.",
+                ExhibitIds = Filter("Caustic", "Hailstone", "SoapBubble", "Strange", "Penrose", "Tiling"),
             },
             new()
             {
@@ -682,6 +712,42 @@ internal static class ExhibitCatalog
                         p1.y);
                     c.DrawPath(arch, fill);
                     c.DrawPath(arch, stroke);
+                }
+                break;
+            }
+
+            case SigilKind.PrismCaustic:
+            {
+                // Equilateral prism + incoming white slit + dispersed spectral fan
+                using var tri = new SKPath();
+                float px = cx - rad * 0.16f;
+                tri.MoveTo(px, cy - rad * 0.68f);
+                tri.LineTo(px + rad * 0.62f, cy + rad * 0.46f);
+                tri.LineTo(px - rad * 0.62f, cy + rad * 0.46f);
+                tri.Close();
+                c.DrawPath(tri, fill);
+                c.DrawPath(tri, stroke);
+
+                c.DrawLine(cx - rad * 0.92f, cy + rad * 0.16f, px - rad * 0.30f, cy - rad * 0.12f, stroke);
+                c.DrawLine(px - rad * 0.30f, cy - rad * 0.12f, px + rad * 0.28f, cy - rad * 0.14f, faint);
+
+                ReadOnlySpan<(float dy, byte rC, byte gC, byte bC)> rays = stackalloc (float, byte, byte, byte)[]
+                {
+                    (-0.02f, 238, 108, 96),
+                    ( 0.22f, 126, 218, 154),
+                    ( 0.46f, 146, 168, 248),
+                };
+                for (int k = 0; k < rays.Length; k++)
+                {
+                    var ray = rays[k];
+                    using var sp = new SKPaint
+                    {
+                        IsAntialias = true,
+                        Style = SKPaintStyle.Stroke,
+                        StrokeWidth = 1.35f,
+                        Color = new SKColor(ray.rC, ray.gC, ray.bC, 224),
+                    };
+                    c.DrawLine(px + rad * 0.28f, cy - rad * 0.14f, cx + rad * 0.92f, cy + ray.dy * rad, sp);
                 }
                 break;
             }
