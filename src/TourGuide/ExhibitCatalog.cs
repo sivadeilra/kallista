@@ -25,6 +25,7 @@ internal enum SigilKind
     SoapFoam,
     PrismCaustic,
     CraquelureVessel,
+    FrostCrystal,
     StrangeAttractor,
     GenericGem,
 }
@@ -126,6 +127,16 @@ internal static class ExhibitCatalog
             "As a freshly fired celadon glaze cools on its ceramic body, traction-free walls along early Iron Wire fissures relax perpendicular tension while keeping parallel tension high—steering every younger Gold Thread crack smoothly into a 90° T-junction, while freshly cooled vessels ring with crystalline kai-pian pings.",
             "Compare Song Ge Celadon's two-stage Gold Thread & Iron Wire crazing against Kintsugi 24k gold repairs, 120° Columnar Basalt, and View → Photoelastic stress fringes.",
             "Click anywhere to apply a cold-drop fracture shock · Drag to brush gold lacquer, tea, or cobalt ink."),
+
+        ["Frost"] = new(
+            "Frost",
+            "Letters sent from heaven.",
+            "Hexagonal Reiter/Gravner–Griffeath ice growth · Eisblumen hoarfrost · Rheinberg darkfield · celesta",
+            SigilKind.FrostCrystal,
+            new SKColor(172, 216, 248),
+            "Where Craquelure watches cooling break a solid apart, Frost watches cooling condense invisible water vapor into six-fold crystal architecture. Falling through shifting temperature and humidity strata, each snow crystal records an atmospheric diary from hexagonal prism core to 60° fern dendrites—paired with arching Eisblumen frost plumes creeping across midnight glass.",
+            "Compare Nakaya's four-stratum Sky Letter against Bentley 1902 silver darkfield, straight-faceted Hexagonal Prism Plates, Twelve-Rayed Twins, and Windowpane Hoarfrost.",
+            "Drag to exhale a warm breath plume and watch frost re-colonize the cleared trail · Click glass to nucleate new shoots."),
 
         ["Almost"] = new(
             "Almost",
@@ -372,6 +383,7 @@ internal static class ExhibitCatalog
             "Littoral",
             "Caustic",
             "Craquelure",
+            "Frost",
             "Hailstone",
             "SoapBubble",
             "Almost",
@@ -445,10 +457,10 @@ internal static class ExhibitCatalog
             new()
             {
                 Id = "geometry-and-chaos",
-                Title = "V · Light, Number & Symmetry",
-                Epigraph = "Caustic cusps, hailstone watersheds, prime soap foams & impossible floors.",
-                Description = "From refractive optical catastrophes in crown and flint glass to the towering 3n+1 Collatz watershed, iridescent prime-factorization soap froths, strange attractors, and golden-ratio Penrose kites.",
-                ExhibitIds = Filter("Caustic", "Hailstone", "SoapBubble", "Strange", "Penrose", "Tiling"),
+                Title = "V · Light, Crystal, Number & Symmetry",
+                Epigraph = "Caustic cusps, snow-crystal letters, hailstone watersheds & impossible floors.",
+                Description = "From refractive optical catastrophes in crown and flint glass and six-fold Nakaya snow crystals to the towering 3n+1 Collatz watershed, prime-factorization soap froths, strange attractors, and Penrose kites.",
+                ExhibitIds = Filter("Caustic", "Frost", "Hailstone", "SoapBubble", "Strange", "Penrose", "Tiling"),
             },
             new()
             {
@@ -787,6 +799,40 @@ internal static class ExhibitCatalog
                 c.DrawLine(cx - R * 0.14f, cy - R * 0.10f, cx + R * 0.42f, cy - R * 0.88f, goldPaint);
                 c.DrawLine(cx + R * 0.24f, cy + R * 0.18f, cx - R * 0.48f, cy + R * 0.86f, goldPaint);
                 c.DrawLine(cx - R * 0.09f, cy + R * 0.42f, cx + R * 0.48f, cy + R * 0.86f, faint);
+                break;
+            }
+
+            case SigilKind.FrostCrystal:
+            {
+                // Hexagonal prism core + six 60-degree dendritic arms with chevron side-barbs
+                using var hexCore = new SKPath();
+                float coreR = rad * 0.30f;
+                for (int k = 0; k < 6; k++)
+                {
+                    float a = k * MathF.PI / 3f - MathF.PI * 0.5f;
+                    float hx = cx + MathF.Cos(a) * coreR;
+                    float hy = cy + MathF.Sin(a) * coreR;
+                    if (k == 0) hexCore.MoveTo(hx, hy); else hexCore.LineTo(hx, hy);
+                }
+                hexCore.Close();
+                c.DrawPath(hexCore, fill);
+                c.DrawPath(hexCore, stroke);
+
+                for (int k = 0; k < 6; k++)
+                {
+                    float a = k * MathF.PI / 3f - MathF.PI * 0.5f;
+                    float dx = MathF.Cos(a);
+                    float dy = MathF.Sin(a);
+                    c.DrawLine(cx + dx * coreR, cy + dy * coreR, cx + dx * rad * 0.92f, cy + dy * rad * 0.92f, stroke);
+
+                    float bx = cx + dx * rad * 0.58f;
+                    float by = cy + dy * rad * 0.58f;
+                    for (int s = -1; s <= 1; s += 2)
+                    {
+                        float ba = a + s * (MathF.PI / 3f);
+                        c.DrawLine(bx, by, bx + MathF.Cos(ba) * rad * 0.26f, by + MathF.Sin(ba) * rad * 0.26f, faint);
+                    }
+                }
                 break;
             }
 
